@@ -1,0 +1,108 @@
+//! The OAuth tables: clients, authorization codes, access tokens, and refresh tokens.
+
+use laravel::db::Json;
+use laravel::model::model;
+use laravel::str::Uuid;
+use laravel::time::Timestamp;
+
+/// An application that may ask users for access, or get tokens for itself.
+#[model(table = "oauth_clients")]
+pub struct Client {
+    pub id: Uuid,
+    /// The user who owns the client, if a user created it.
+    pub user_id: Option<i64>,
+    pub name: String,
+    /// The secret's hash. Public clients, such as native apps and MCP connectors, have none.
+    #[serde(skip)]
+    pub secret: Option<laravel::hash::PasswordHash>,
+    pub redirect_uris: Json<Vec<String>>,
+    pub grant_types: Json<Vec<String>>,
+    /// Whether users approve this client without a consent screen, for the application's own
+    /// first-party clients. A dynamically registered client always shows consent.
+    #[default]
+    pub skips_consent: bool,
+    /// Whether the client registered itself through `POST /oauth/register`.
+    #[default]
+    pub registered: bool,
+    pub logo_uri: Option<String>,
+    pub client_uri: Option<String>,
+    #[default]
+    pub revoked: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Client {
+    /// Find a client that hasn't been revoked.
+    pub async fn find_active(id: &str) -> laravel::Result<Option<Self>> {
+        let Ok(id) = id.parse::<Uuid>() else {
+            return Ok(None);
+        };
+        Ok(Self::find(id).await?.filter(|client| !client.revoked))
+    }
+
+    /// Whether the client keeps a secret, and so must authenticate at the token endpoint.
+    #[must_use]
+    pub const fn confidential(&self) -> bool {
+        self.secret.is_some()
+    }
+
+    #[must_use]
+    pub fn has_grant_type(&self, grant: &str) -> bool {
+        self.grant_types.iter().any(|allowed| allowed == grant)
+    }
+
+    /// Whether users go straight through without a consent screen.
+    #[must_use]
+    pub const fn skips_authorization(&self) -> bool {
+        self.skips_consent && !self.registered
+    }
+}
+
+/// A single-use code a user's approval gives the client, to exchange for tokens.
+#[model(table = "oauth_auth_codes")]
+pub struct AuthCode {
+    /// The SHA-256 hash of the code the client holds.
+    pub id: String,
+    pub user_id: i64,
+    pub client_id: Uuid,
+    pub scopes: Json<Vec<String>>,
+    /// The redirect URI the authorization request named, which the token request must repeat.
+    pub redirect_uri: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
+    /// The resource the tokens are for, such as an MCP server's URL, which becomes their audience.
+    pub resource: Option<String>,
+    #[default]
+    pub revoked: bool,
+    pub expires_at: Timestamp,
+}
+
+/// An access token's record. The token itself is a JWT whose `jti` is this record's ID.
+#[model(table = "oauth_access_tokens")]
+pub struct AccessToken {
+    pub id: String,
+    /// The user the token acts for, or `None` for a client credentials token.
+    pub user_id: Option<i64>,
+    pub client_id: Uuid,
+    pub name: Option<String>,
+    pub scopes: Json<Vec<String>>,
+    /// The resource the token is for, its JWT `aud`. Without one, the audience is the client.
+    pub resource: Option<String>,
+    #[default]
+    pub revoked: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+/// A refresh token's record, for the access token it can replace.
+#[model(table = "oauth_refresh_tokens")]
+pub struct RefreshToken {
+    /// The SHA-256 hash of the token the client holds.
+    pub id: String,
+    pub access_token_id: String,
+    #[default]
+    pub revoked: bool,
+    pub expires_at: Timestamp,
+}

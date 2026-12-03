@@ -1,0 +1,198 @@
+//! Checking access tokens on API requests: the request guard for `Authenticate::via`, the
+//! [`token`] the request carries, and middleware that requires scopes.
+
+use std::fmt;
+use std::marker::PhantomData;
+
+use laravel::auth::RequestGuard;
+use laravel::http::{Middleware, Next, Request, Response, StatusCode};
+use laravel::str::Uuid;
+use laravel::time::Timestamp;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::OAuthUser;
+use crate::config::config;
+use crate::keys::Keys;
+use crate::models::{AccessToken, Client};
+use crate::tokens::{now, resource_of};
+
+/// A live access token, as a request presented it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Token {
+    pub id: String,
+    pub client_id: Uuid,
+    /// The user the token acts for, or `None` for a client acting for itself.
+    pub user_id: Option<i64>,
+    pub scopes: Vec<String>,
+    /// The resource the token is bound to, such as an MCP server's URL.
+    pub resource: Option<String>,
+    pub expires_at: Timestamp,
+}
+
+impl Token {
+    /// Whether the token grants `scope`, directly or through a scope that includes it.
+    #[must_use]
+    pub fn can(&self, scope: &str) -> bool {
+        config().expand(&self.scopes).iter().any(|granted| granted == scope)
+    }
+
+    #[must_use]
+    pub fn cant(&self, scope: &str) -> bool {
+        !self.can(scope)
+    }
+}
+
+/// The access token in the request's `Authorization: Bearer` header, if it's signed by this
+/// server, current, and not revoked, and its client is still active.
+///
+/// # Errors
+///
+/// Fails when the signing key or the database does.
+pub async fn token(request: &Request) -> laravel::Result<Option<Token>> {
+    Ok(live_token(request).await?.map(|(token, _)| token))
+}
+
+async fn live_token(request: &Request) -> laravel::Result<Option<(Token, Client)>> {
+    let Some(bearer) = request.bearer_token() else {
+        return Ok(None);
+    };
+    let keys = laravel::resolve::<Keys>().await?;
+    let Some(claims) = keys.verify(bearer, now().as_second()) else {
+        return Ok(None);
+    };
+    let Some(jti) = claims.get("jti").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(record) = AccessToken::find(jti.to_owned()).await? else {
+        return Ok(None);
+    };
+    let audience = claims.get("aud").and_then(Value::as_str);
+    let expected = record.resource.clone().unwrap_or_else(|| record.client_id.to_string());
+    if record.revoked || record.expires_at <= now() || audience != Some(expected.as_str()) {
+        return Ok(None);
+    }
+    // A token bound to a resource, such as one MCP server, works only there.
+    if record
+        .resource
+        .as_ref()
+        .is_some_and(|resource| *resource != resource_of(request))
+    {
+        return Ok(None);
+    }
+    let Some(client) = Client::find_active(&record.client_id.to_string()).await? else {
+        return Ok(None);
+    };
+    let token = Token {
+        id: record.id,
+        client_id: record.client_id,
+        user_id: record.user_id,
+        scopes: record.scopes.0,
+        resource: record.resource,
+        expires_at: record.expires_at,
+    };
+    Ok(Some((token, client)))
+}
+
+/// The request guard for routes that take access tokens, for the application's user model `U`.
+/// A client credentials token acts for no user, so it doesn't pass; check those with [`Scopes`].
+///
+/// ```ignore
+/// use laravel::auth::Authenticate;
+///
+/// route.middleware(Authenticate::via::<passport::TokenGuard<User>>()).group(|route| {
+///     route.get("/api/me", users::me);
+/// });
+/// ```
+pub struct TokenGuard<U>(PhantomData<fn() -> U>);
+
+impl<U> TokenGuard<U> {
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<U> fmt::Debug for TokenGuard<U> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenGuard")
+    }
+}
+
+impl<U: OAuthUser> RequestGuard for TokenGuard<U> {
+    type User = U;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<U>> {
+        let Some((token, client)) = live_token(request).await? else {
+            return Ok(None);
+        };
+        let Some(user_id) = token.user_id else {
+            return Ok(None);
+        };
+        Ok(U::find_oauth_user(user_id)
+            .await?
+            .filter(|user| user.may_connect(&client)))
+    }
+}
+
+/// Middleware that requires an access token with scopes: all of them with [`Scopes::all`], or at
+/// least one with [`Scopes::any`]. A request without a live token gets a `401`, and a token
+/// without the scopes gets a `403` that names them.
+///
+/// ```ignore
+/// route.post("/mcp", handler).middleware((
+///     Authenticate::via::<passport::TokenGuard<User>>(),
+///     passport::Scopes::any(["mcp:use", "mcp:read"]),
+/// ));
+/// ```
+#[derive(Clone, Debug)]
+pub struct Scopes {
+    scopes: Vec<String>,
+    all: bool,
+}
+
+impl Scopes {
+    pub fn all(scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            scopes: scopes.into_iter().map(Into::into).collect(),
+            all: true,
+        }
+    }
+
+    pub fn any(scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            scopes: scopes.into_iter().map(Into::into).collect(),
+            all: false,
+        }
+    }
+}
+
+impl Middleware for Scopes {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let Some(token) = token(&request).await? else {
+            return Ok(bearer_error(StatusCode::UNAUTHORIZED, "invalid_token", None));
+        };
+        let allowed = if self.all {
+            self.scopes.iter().all(|scope| token.can(scope))
+        } else {
+            self.scopes.is_empty() || self.scopes.iter().any(|scope| token.can(scope))
+        };
+        if !allowed {
+            return Ok(bearer_error(
+                StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                Some(&self.scopes.join(" ")),
+            ));
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+fn bearer_error(status: StatusCode, error: &str, scope: Option<&str>) -> Response {
+    let mut challenge = format!("Bearer error=\"{error}\"");
+    if let Some(scope) = scope {
+        challenge.push_str(&format!(", scope=\"{scope}\""));
+    }
+    Response::new(laravel::http::Json(serde_json::json!({ "error": error })))
+        .with_status(status)
+        .with_header("www-authenticate", challenge)
+}

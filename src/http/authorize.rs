@@ -1,0 +1,503 @@
+//! `GET /oauth/authorize`: a client asks a signed-in user for access, the user approves or
+//! denies it on the consent screen, and the client gets an authorization code.
+//!
+//! Each consent screen holds its own pending request in the session, keyed by its `authToken`,
+//! so a retry or a second tab doesn't make an open screen stale. A screen that is stale anyway,
+//! such as after its session ended, gets the `oauth/authorize-expired` page with a `409`.
+
+use std::collections::HashMap;
+
+use laravel::auth::Authenticated;
+use laravel::db::Json;
+use laravel::http::{Middleware, Next, Request, Response};
+use laravel::inertia::{self, props};
+use laravel::model::create;
+use serde::{Deserialize, Serialize};
+
+use serde_json::json;
+use subtle::ConstantTimeEq as _;
+
+use super::{away, with_query};
+use crate::OAuthUser;
+use crate::config::config;
+use crate::models::{AccessToken, AuthCode, Client};
+use crate::tokens::{after, now, secret, sha256_hex, valid_resource};
+
+/// The session key of the pending authorization requests.
+const PENDING: &str = "passport.authorizations";
+
+/// How many consent screens a session keeps open at once, few enough for a cookie session.
+const MAX_PENDING: usize = 5;
+
+/// How long a consent screen stays valid, in seconds.
+const PENDING_LIFETIME: i64 = 3600;
+
+/// An authorization request the user is looking at.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Pending {
+    token: String,
+    user_id: i64,
+    client_id: String,
+    redirect_uri: String,
+    /// Whether the request named its redirect URI, which the token request must then repeat.
+    explicit_redirect: bool,
+    scopes: Vec<String>,
+    state: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    created_at: i64,
+}
+
+/// Why an authorization request can't go on.
+enum Rejection {
+    /// The client or its redirect URI isn't known, so the error can't go back to it.
+    Page(&'static str),
+    /// An error for the client, sent back to its redirect URI.
+    Client {
+        redirect_uri: String,
+        state: Option<String>,
+        error: &'static str,
+        description: &'static str,
+    },
+}
+
+/// Answers a guest's authorization request that asked not to be prompted (`prompt=none`) with
+/// `login_required`, rather than the login page that [`Authenticate`](laravel::auth::Authenticate)
+/// sends other guests to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PromptNone;
+
+impl Middleware for PromptNone {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let query = query(&request);
+        let prompt_none = query
+            .get("prompt")
+            .is_some_and(|prompt| prompt.split_whitespace().any(|p| p == "none"));
+        if !prompt_none || request.authenticated().await? {
+            return Ok(next.run(request).await);
+        }
+        match validate(&query).await {
+            Ok(pending) => reject(
+                &request,
+                Rejection::Client {
+                    redirect_uri: pending.redirect_uri,
+                    state: pending.state,
+                    error: "login_required",
+                    description: "The user isn't signed in.",
+                },
+            ),
+            Err(rejection) => reject(&request, rejection),
+        }
+    }
+}
+
+/// `GET /oauth/authorize`
+pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> laravel::Result<Response> {
+    let query = query(&request);
+    let pending = match validate(&query).await {
+        Ok(pending) => pending,
+        Err(rejection) => return reject(&request, rejection),
+    };
+    let prompt: Vec<&str> = query
+        .get("prompt")
+        .map(|p| p.split_whitespace().collect())
+        .unwrap_or_default();
+
+    let client = Client::find_active(&pending.client_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(400, "The client is no longer active."))?;
+    if !user.may_connect(&client) {
+        return Err(laravel::abort_with(403, "You can't connect this application."));
+    }
+
+    let pending = Pending {
+        user_id: user.auth_id(),
+        ..pending
+    };
+    if !prompt.contains(&"consent")
+        && (client.skips_authorization() || (!client.registered && granted_before(&pending, &client).await?))
+    {
+        return approve_pending(&request, &pending, pending.scopes.clone()).await;
+    }
+    if prompt.contains(&"none") {
+        return reject(
+            &request,
+            Rejection::Client {
+                redirect_uri: pending.redirect_uri,
+                state: pending.state,
+                error: "consent_required",
+                description: "The user hasn't approved this client.",
+            },
+        );
+    }
+
+    remember(&request, pending.clone())?;
+    let settings = config();
+    let describe = |ids: &[String]| {
+        ids.iter()
+            .map(|id| json!({ "id": id, "description": settings.scope(id).map_or(id.as_str(), |s| &s.description) }))
+            .collect::<Vec<_>>()
+    };
+    let redirect_host = url::Url::parse(&pending.redirect_uri)
+        .ok()
+        .map(|url| url.host_str().map_or_else(|| url.scheme().to_owned(), str::to_owned));
+
+    Ok(Response::new(inertia::render(
+        "oauth/authorize",
+        props! {
+            "client" => json!({
+                "id": client.id.to_string(),
+                "name": client.name,
+                "logoUri": client.logo_uri,
+                "clientUri": client.client_uri,
+                "registered": client.registered,
+                "redirectHost": redirect_host,
+            }),
+            "scopes" => describe(&pending.scopes),
+            "includedScopes" => describe(&settings.expand(&pending.scopes)),
+            "authToken" => pending.token,
+            "csrfToken" => request.session()?.token(),
+            "approveUrl" => laravel::url::to("/oauth/authorize"),
+            "denyUrl" => laravel::url::to("/oauth/authorize/deny"),
+        },
+    )))
+}
+
+#[laravel::input]
+pub struct Decision {
+    auth_token: Option<String>,
+    /// Narrower scopes than the client asked for, separated by spaces, such as `mcp:read` when
+    /// the user approves read-only access.
+    scope: Option<String>,
+}
+
+/// `POST /oauth/authorize`: the user approves. A native form post, not an Inertia visit, since
+/// the answer is a redirect to the client's site.
+pub async fn approve<U: OAuthUser>(user: Authenticated<U>, request: Request) -> laravel::Result<Response> {
+    let decision: Decision = request.parse()?;
+    let Some(pending) = take(
+        &request,
+        decision.auth_token.as_deref().unwrap_or_default(),
+        user.auth_id(),
+    )?
+    else {
+        return expired();
+    };
+    let Some(client) = Client::find_active(&pending.client_id).await? else {
+        return expired();
+    };
+    if !user.may_connect(&client) {
+        return Err(laravel::abort_with(403, "You can't connect this application."));
+    }
+
+    let scopes = match decision
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+    {
+        None => pending.scopes.clone(),
+        Some(chosen) => {
+            let allowed = config().expand(&pending.scopes);
+            let chosen: Vec<String> = chosen.split_whitespace().map(str::to_owned).collect();
+            if chosen.iter().any(|scope| !allowed.contains(scope)) {
+                return Err(laravel::abort_with(
+                    400,
+                    "Only scopes the client asked for can be approved.",
+                ));
+            }
+            chosen
+        }
+    };
+    approve_pending(&request, &pending, scopes).await
+}
+
+/// `POST /oauth/authorize/deny`: the user denies, and the client hears so.
+pub async fn deny<U: OAuthUser>(user: Authenticated<U>, request: Request) -> laravel::Result<Response> {
+    let decision: Decision = request.parse()?;
+    let Some(pending) = take(
+        &request,
+        decision.auth_token.as_deref().unwrap_or_default(),
+        user.auth_id(),
+    )?
+    else {
+        return expired();
+    };
+    let url = with_query(
+        &pending.redirect_uri,
+        &[
+            ("error", Some("access_denied")),
+            ("error_description", Some("The user denied the request.")),
+            ("state", pending.state.as_deref()),
+        ],
+    );
+    away(&request, &url)
+}
+
+fn expired() -> laravel::Result<Response> {
+    Ok(Response::new(inertia::render("oauth/authorize-expired", props! {})).with_status(409))
+}
+
+async fn approve_pending(request: &Request, pending: &Pending, scopes: Vec<String>) -> laravel::Result<Response> {
+    let code = secret();
+    let client_id = pending
+        .client_id
+        .parse::<laravel::str::Uuid>()
+        .map_err(|_| laravel::abort_with(400, "The client is no longer active."))?;
+    create!(AuthCode {
+        id: sha256_hex(&code),
+        user_id: pending.user_id,
+        client_id: client_id,
+        scopes: Json(scopes),
+        redirect_uri: pending.explicit_redirect.then(|| pending.redirect_uri.clone()),
+        code_challenge: pending.code_challenge.clone(),
+        code_challenge_method: pending.code_challenge_method.clone(),
+        resource: pending.resource.clone(),
+        expires_at: after(config().auth_code_lifetime),
+    })
+    .await?;
+
+    let url = with_query(
+        &pending.redirect_uri,
+        &[("code", Some(&code)), ("state", pending.state.as_deref())],
+    );
+    away(request, &url)
+}
+
+/// Whether the user already granted `client` every scope it asks for, with a token still live.
+async fn granted_before(pending: &Pending, client: &Client) -> laravel::Result<bool> {
+    let tokens = AccessToken::query()
+        .filter(
+            AccessToken::user_id.eq(pending.user_id)
+                & AccessToken::client_id.eq(client.id)
+                & AccessToken::revoked.eq(false)
+                & AccessToken::expires_at.is_future(),
+        )
+        .get()
+        .await?;
+    if tokens.is_empty() {
+        return Ok(false);
+    }
+    let granted: Vec<String> = tokens.iter().flat_map(|token| token.scopes.iter().cloned()).collect();
+    let granted = config().expand(&granted);
+    Ok(pending.scopes.iter().all(|scope| granted.contains(scope)))
+}
+
+fn query(request: &Request) -> HashMap<String, String> {
+    url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect()
+}
+
+async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection> {
+    let param = |name: &str| query.get(name).map(String::as_str).filter(|value| !value.is_empty());
+
+    let client_id = param("client_id").ok_or(Rejection::Page("The request names no client."))?;
+    let client = Client::find_active(client_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|client| client.has_grant_type("authorization_code"))
+        .ok_or(Rejection::Page(
+            "The client is unknown, or may not ask users for access.",
+        ))?;
+
+    let (redirect_uri, explicit_redirect) = match param("redirect_uri") {
+        Some(requested)
+            if client
+                .redirect_uris
+                .iter()
+                .any(|registered| redirect_matches(registered, requested)) =>
+        {
+            (requested.to_owned(), true)
+        }
+        Some(_) => return Err(Rejection::Page("The redirect URI isn't one the client registered.")),
+        None => match client.redirect_uris.as_slice() {
+            [only] => (only.clone(), false),
+            _ => {
+                return Err(Rejection::Page(
+                    "The request must name one of the client's redirect URIs.",
+                ));
+            }
+        },
+    };
+    let state = param("state").map(str::to_owned);
+    let error = |error, description| Rejection::Client {
+        redirect_uri: redirect_uri.clone(),
+        state: state.clone(),
+        error,
+        description,
+    };
+
+    if param("response_type") != Some("code") {
+        return Err(error(
+            "unsupported_response_type",
+            "Only the `code` response type is supported.",
+        ));
+    }
+
+    let settings = config();
+    let mut scopes: Vec<String> = Vec::new();
+    for scope in param("scope").unwrap_or_default().split_whitespace() {
+        if settings.scope(scope).is_none() {
+            return Err(error(
+                "invalid_scope",
+                "The request asks for a scope that doesn't exist.",
+            ));
+        }
+        if !scopes.iter().any(|known| known == scope) {
+            scopes.push(scope.to_owned());
+        }
+    }
+    if scopes.is_empty() {
+        scopes.clone_from(&settings.default_scopes);
+    }
+
+    let resource = match param("resource") {
+        None => None,
+        Some(resource) => Some(
+            valid_resource(resource)
+                .ok_or_else(|| error("invalid_target", "The resource isn't a URL on this application."))?,
+        ),
+    };
+
+    let code_challenge = param("code_challenge").map(str::to_owned);
+    let code_challenge_method = match (&code_challenge, param("code_challenge_method")) {
+        (None, _) if !client.confidential() => {
+            return Err(error(
+                "invalid_request",
+                "Public clients must send a PKCE code challenge.",
+            ));
+        }
+        (None, _) => None,
+        (Some(_), Some("S256")) => Some("S256".to_owned()),
+        (Some(_), _) => return Err(error("invalid_request", "The code challenge method must be S256.")),
+    };
+    if code_challenge
+        .as_deref()
+        .is_some_and(|challenge| !valid_challenge(challenge))
+    {
+        return Err(error(
+            "invalid_request",
+            "The code challenge isn't a valid S256 challenge.",
+        ));
+    }
+
+    Ok(Pending {
+        token: laravel::str::random(40),
+        user_id: 0,
+        client_id: client.id.to_string(),
+        redirect_uri,
+        explicit_redirect,
+        scopes,
+        state,
+        code_challenge,
+        code_challenge_method,
+        resource,
+        created_at: now().as_second(),
+    })
+}
+
+fn reject(request: &Request, rejection: Rejection) -> laravel::Result<Response> {
+    match rejection {
+        Rejection::Page(message) => Err(laravel::abort_with(400, message)),
+        Rejection::Client {
+            redirect_uri,
+            state,
+            error,
+            description,
+        } => away(
+            request,
+            &with_query(
+                &redirect_uri,
+                &[
+                    ("error", Some(error)),
+                    ("error_description", Some(description)),
+                    ("state", state.as_deref()),
+                ],
+            ),
+        ),
+    }
+}
+
+/// A base64url SHA-256 digest: 43 characters, as RFC 7636 makes them.
+fn valid_challenge(challenge: &str) -> bool {
+    challenge.len() == 43
+        && challenge
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Whether `requested` is the registered redirect URI. A loopback URI may use any port, as
+/// [RFC 8252](https://datatracker.ietf.org/doc/html/rfc8252#section-7.3) asks, since native
+/// apps listen on whichever port is free.
+pub(crate) fn redirect_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Ok(registered), Ok(requested)) = (url::Url::parse(registered), url::Url::parse(requested)) else {
+        return false;
+    };
+    let loopback =
+        |url: &url::Url| url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
+    loopback(&registered)
+        && loopback(&requested)
+        && registered.host_str() == requested.host_str()
+        && registered.path() == requested.path()
+        && registered.query() == requested.query()
+}
+
+fn remember(request: &Request, pending: Pending) -> laravel::Result<()> {
+    let session = request.session()?;
+    let cutoff = now().as_second() - PENDING_LIFETIME;
+    let mut all: Vec<Pending> = session.get(PENDING).unwrap_or_default();
+    all.retain(|other| other.created_at > cutoff);
+    all.push(pending);
+    let excess = all.len().saturating_sub(MAX_PENDING);
+    all.drain(..excess);
+    session.put(PENDING, all);
+    Ok(())
+}
+
+/// Take the pending request behind a consent screen's `token`, if it's still live and belongs to
+/// `user_id`.
+fn take(request: &Request, token: &str, user_id: i64) -> laravel::Result<Option<Pending>> {
+    let session = request.session()?;
+    let mut all: Vec<Pending> = session.get(PENDING).unwrap_or_default();
+    let Some(index) = all
+        .iter()
+        .position(|pending| bool::from(pending.token.as_bytes().ct_eq(token.as_bytes())))
+    else {
+        return Ok(None);
+    };
+    let pending = all.remove(index);
+    session.put(PENDING, all);
+    let live = pending.created_at > now().as_second() - PENDING_LIFETIME;
+    Ok((live && pending.user_id == user_id).then_some(pending))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_redirects_may_use_any_port() {
+        assert!(redirect_matches(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:53682/callback"
+        ));
+        assert!(redirect_matches("http://localhost:1234/cb", "http://localhost:9999/cb"));
+        assert!(!redirect_matches("http://localhost/cb", "http://localhost:9999/other"));
+        assert!(!redirect_matches("https://claude.ai/cb", "https://claude.ai:8443/cb"));
+        assert!(!redirect_matches("http://127.0.0.1/cb", "http://localhost/cb"));
+    }
+
+    #[test]
+    fn challenges_are_base64url_digests() {
+        assert!(valid_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+        assert!(!valid_challenge("too-short"));
+        assert!(!valid_challenge("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw+cM"));
+    }
+}

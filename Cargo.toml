@@ -1,0 +1,40 @@
+[package]
+name = "passport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+description = "An OAuth 2 authorization server for Laravel for Rust: authorization codes with PKCE, refresh tokens, client credentials, dynamic client registration, and consent."
+license = "MIT"
+repository = "https://github.com/reusserdesign/laravel-rust-passport"
+
+[lib]
+name = "passport"
+path = "src/lib.rs"
+
+[features]
+default = ["database-sqlite"]
+database-sqlite = ["laravel-rust/database-sqlite"]
+database-mysql = ["laravel-rust/database-mysql"]
+database-postgres = ["laravel-rust/database-postgres"]
+
+[dependencies]
+laravel-rust = { version = "0.1.4", default-features = false, features = ["database", "inertia"] }
+base64 = "0.23"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Generating an RSA key is slow without optimizations, and tests sign tokens with one.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3

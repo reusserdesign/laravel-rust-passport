@@ -1,0 +1,153 @@
+//! Issuing and revoking tokens.
+
+use laravel::db::Json;
+use laravel::model::{create, update};
+use laravel::time::{SignedDuration, Timestamp};
+use serde::Serialize;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::config::config;
+use crate::keys::Keys;
+use crate::models::{AccessToken, Client, RefreshToken};
+
+/// The token endpoint's successful answer.
+#[derive(Debug, Serialize)]
+pub(crate) struct Issued {
+    pub token_type: &'static str,
+    pub expires_in: i64,
+    pub access_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    pub scope: String,
+}
+
+/// A random secret for a code or token: 64 letters and digits, about 380 bits.
+pub(crate) fn secret() -> String {
+    laravel::str::random(64)
+}
+
+pub(crate) fn sha256_hex(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub(crate) fn now() -> Timestamp {
+    laravel::now().timestamp()
+}
+
+pub(crate) fn after(lifetime: SignedDuration) -> Timestamp {
+    now().checked_add(lifetime).unwrap_or(Timestamp::MAX)
+}
+
+/// The issuer: `PASSPORT_ISSUER`, or the application's URL.
+pub(crate) fn issuer() -> String {
+    config()
+        .issuer
+        .unwrap_or_else(|| laravel::config().app.url.clone())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// The application's URL, without a trailing slash.
+fn app_url() -> String {
+    laravel::config().app.url.trim_end_matches('/').to_owned()
+}
+
+/// A resource indicator ([RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707)) a client may
+/// ask a token for: an absolute URL on this application without a fragment, such as an MCP
+/// server's. Tokens are never issued for another site's resources, which could trust this
+/// server's keys too. Returned without a trailing slash.
+pub(crate) fn valid_resource(resource: &str) -> Option<String> {
+    let url = url::Url::parse(resource).ok()?;
+    if url.fragment().is_some() || !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let resource = resource.trim_end_matches('/');
+    let app = app_url();
+    (resource == app || resource.starts_with(&format!("{app}/"))).then(|| resource.to_owned())
+}
+
+/// The resource a request is for: the application's URL and the request's path, the way
+/// protected resource metadata names it.
+pub(crate) fn resource_of(request: &laravel::http::Request) -> String {
+    format!("{}{}", app_url(), request.path().trim_end_matches('/'))
+}
+
+/// Issue an access token for `client`, acting for `user_id` (or for itself when `None`), with a
+/// refresh token when `refresh` is set.
+pub(crate) async fn issue(
+    keys: &Keys,
+    client: &Client,
+    user_id: Option<i64>,
+    scopes: Vec<String>,
+    resource: Option<String>,
+    refresh: bool,
+) -> laravel::Result<Issued> {
+    let settings = config();
+    let id = laravel::str::random(80);
+    let issued_at = now();
+    let expires_at = after(settings.access_token_lifetime);
+
+    create!(AccessToken {
+        id: id.clone(),
+        user_id: user_id,
+        client_id: client.id,
+        name: None::<String>,
+        scopes: Json(scopes.clone()),
+        resource: resource.clone(),
+        expires_at: expires_at,
+    })
+    .await?;
+
+    let mut claims = json!({
+        "iss": issuer(),
+        "aud": resource.unwrap_or_else(|| client.id.to_string()),
+        "client_id": client.id.to_string(),
+        "jti": id,
+        "iat": issued_at.as_second(),
+        "nbf": issued_at.as_second(),
+        "exp": expires_at.as_second(),
+        "scopes": scopes,
+    });
+    if let Some(user_id) = user_id {
+        claims["sub"] = json!(user_id.to_string());
+    }
+
+    let refresh_token = if refresh {
+        let token = secret();
+        create!(RefreshToken {
+            id: sha256_hex(&token),
+            access_token_id: id.clone(),
+            expires_at: after(settings.refresh_token_lifetime),
+        })
+        .await?;
+        Some(token)
+    } else {
+        None
+    };
+
+    Ok(Issued {
+        token_type: "Bearer",
+        expires_in: expires_at.as_second() - issued_at.as_second(),
+        access_token: keys.sign(&claims)?,
+        refresh_token,
+        scope: scopes.join(" "),
+    })
+}
+
+/// Revoke an access token and the refresh tokens that could replace it.
+pub(crate) async fn revoke_access_token(id: &str) -> laravel::Result<()> {
+    update!(AccessToken::query().filter(AccessToken::id.eq(id)) { revoked: true }).await?;
+    update!(RefreshToken::query().filter(RefreshToken::access_token_id.eq(id)) { revoked: true }).await?;
+    Ok(())
+}
+
+/// Revoke every token `user_id` granted `client`, so the client loses access at once.
+pub(crate) async fn revoke_grant(user_id: i64, client: laravel::str::Uuid) -> laravel::Result<u64> {
+    let tokens = AccessToken::query().filter(AccessToken::user_id.eq(user_id) & AccessToken::client_id.eq(client));
+    let ids: Vec<String> = tokens.clone().pluck(AccessToken::id).await?;
+    update!(RefreshToken::query().filter(RefreshToken::access_token_id.is_in(&ids)) { revoked: true }).await?;
+    let revoked = update!(tokens.filter(AccessToken::revoked.eq(false)) { revoked: true }).await?;
+    Ok(revoked)
+}

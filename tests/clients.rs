@@ -1,0 +1,234 @@
+mod support;
+
+use laravel::testing::prelude::*;
+use passport::models::{AccessToken, Client};
+use support::*;
+
+#[tokio::test]
+async fn registration_creates_a_public_client() {
+    let app = app();
+    taylor(&app).await;
+
+    let response = app
+        .post("/oauth/register")
+        .json(json!({ "client_name": "Claude", "redirect_uris": [REDIRECT_URI], "logo_uri": "https://claude.ai/logo.png" }))
+        .await;
+    response
+        .assert_created()
+        .assert_json_path("client_name", "Claude")
+        .assert_json_path("token_endpoint_auth_method", "none")
+        .assert_json_path("grant_types", json!(["authorization_code", "refresh_token"]))
+        .assert_json_path("logo_uri", "https://claude.ai/logo.png")
+        .assert_json_missing_path("client_secret");
+
+    let id = response.json()["client_id"].as_str().unwrap().to_owned();
+    let client = app
+        .scope(async || Client::find_active(&id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(client.registered);
+    assert!(!client.confidential());
+}
+
+#[tokio::test]
+async fn registration_refuses_redirects_off_the_permitted_domains() {
+    let app = app();
+    taylor(&app).await;
+
+    for uris in [
+        json!(["https://claude.ai.evil.com/cb"]),
+        json!(["https://user:pass@claude.ai/cb"]),
+        json!([format!("https://claude.ai/{}", "a".repeat(1025))]),
+        json!(vec!["https://claude.ai/cb"; 11]),
+        json!([]),
+    ] {
+        app.post("/oauth/register")
+            .json(json!({ "client_name": "Evil", "redirect_uris": uris }))
+            .await
+            .assert_status(400)
+            .assert_json_path("error", "invalid_redirect_uri");
+    }
+
+    let clients = app.scope(async || Client::query().count().await).await.unwrap();
+    assert_eq!(clients, 0);
+}
+
+#[tokio::test]
+async fn registration_is_throttled() {
+    let app = app();
+    taylor(&app).await;
+
+    for _ in 0..10 {
+        register(&app).await;
+    }
+    app.post("/oauth/register")
+        .json(json!({ "redirect_uris": [REDIRECT_URI] }))
+        .await
+        .assert_status(429);
+}
+
+#[tokio::test]
+async fn registration_can_be_turned_off() {
+    let app = app_with(|config| config.section_mut::<passport::PassportConfig>().registration.enabled = false);
+    taylor(&app).await;
+
+    app.post("/oauth/register")
+        .json(json!({ "redirect_uris": [REDIRECT_URI] }))
+        .await
+        .assert_not_found();
+    app.get("/.well-known/oauth-authorization-server")
+        .await
+        .assert_json_missing_path("registration_endpoint");
+}
+
+#[tokio::test]
+async fn first_party_clients_skip_consent_but_registered_ones_never_do() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    app.command_args([
+        "passport:client",
+        "--name",
+        "Mobile",
+        "--public",
+        "--skip-consent",
+        "--redirect-uri",
+        REDIRECT_URI,
+    ])
+    .await
+    .assert_successful();
+    let mobile = app
+        .scope(async || Client::query().first().await)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let response = app
+        .get(authorize_url(&mobile.id.to_string(), "mcp:use"))
+        .acting_as(&taylor)
+        .await;
+    assert!(redirect_param(&response, "code").is_some());
+
+    let registered = register(&app).await;
+    app.scope(async || {
+        let mut client = Client::find_active(&registered).await?.unwrap();
+        laravel::model::update!(client { skips_consent: true }).await
+    })
+    .await
+    .unwrap();
+    consent(&app, &taylor, &authorize_url(&registered, "mcp:use")).await;
+}
+
+#[tokio::test]
+async fn confidential_clients_get_tokens_for_themselves() {
+    let app = app();
+    taylor(&app).await;
+    let output = app
+        .command_args(["passport:client", "--name", "Reports", "--client-credentials"])
+        .await;
+    output.assert_successful();
+    let client = app
+        .scope(async || Client::query().first().await)
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = output.error_output();
+    let secret = stderr
+        .lines()
+        .skip_while(|line| !line.contains("Client secret"))
+        .nth(1)
+        .expect("the command prints the secret")
+        .trim()
+        .to_owned();
+
+    app.post("/oauth/token")
+        .form(
+            json!({ "grant_type": "client_credentials", "client_id": client.id.to_string(), "client_secret": "wrong" }),
+        )
+        .await
+        .assert_status(401);
+
+    let tokens = app
+        .post("/oauth/token")
+        .header(
+            "authorization",
+            format!(
+                "Basic {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    format!("{}:{secret}", client.id)
+                )
+            ),
+        )
+        .form(json!({ "grant_type": "client_credentials", "scope": "mcp:read" }))
+        .await;
+    tokens.assert_ok().assert_json_missing_path("refresh_token");
+    let access_token = tokens.json()["access_token"].as_str().unwrap().to_owned();
+
+    app.get("/api/token")
+        .header("accept", "application/json")
+        .token(&access_token)
+        .await
+        .assert_ok()
+        .assert_json_path("user_id", Value::Null);
+    app.get("/api/me")
+        .header("accept", "application/json")
+        .token(&access_token)
+        .await
+        .assert_status(401);
+}
+
+#[tokio::test]
+async fn revoked_clients_lose_their_tokens() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let (client_id, tokens) = connect(&app, &taylor, "mcp:use").await;
+
+    app.scope(async || {
+        let mut client = Client::find_active(&client_id).await?.unwrap();
+        laravel::model::update!(client { revoked: true }).await
+    })
+    .await
+    .unwrap();
+
+    app.get("/api/me")
+        .header("accept", "application/json")
+        .token(tokens["access_token"].as_str().unwrap())
+        .await
+        .assert_status(401);
+}
+
+#[tokio::test]
+async fn pruning_deletes_old_registered_clients_without_live_tokens() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let (connected, _) = connect(&app, &taylor, "mcp:use").await;
+    let abandoned = register(&app).await;
+
+    app.command("passport:prune-clients --days=0").await.assert_successful();
+    let kept = app.scope(async || Client::query().count().await).await.unwrap();
+    assert_eq!(kept, 2, "without --force the command only lists them");
+
+    app.command("passport:prune-clients --days=0 --force")
+        .await
+        .assert_successful();
+    let connected_left = app.scope(async || Client::find_active(&connected).await).await.unwrap();
+    let abandoned_left = app.scope(async || Client::find_active(&abandoned).await).await.unwrap();
+    assert!(connected_left.is_some());
+    assert!(abandoned_left.is_none());
+}
+
+#[tokio::test]
+async fn purging_keeps_tokens_that_can_still_be_refreshed() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let (client_id, tokens) = connect(&app, &taylor, "mcp:use").await;
+    refresh(&app, &client_id, tokens["refresh_token"].as_str().unwrap())
+        .await
+        .assert_ok();
+
+    app.command("passport:purge --days=0").await.assert_successful();
+
+    let remaining = app.scope(async || AccessToken::query().count().await).await.unwrap();
+    assert_eq!(remaining, 1, "the revoked token goes, the live one stays");
+}

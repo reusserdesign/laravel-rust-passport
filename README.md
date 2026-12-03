@@ -1,0 +1,158 @@
+# Passport for Laravel for Rust
+
+An OAuth 2 authorization server for [Laravel for Rust](https://github.com/laravel/rust-framework), after [Laravel Passport](https://github.com/laravel/passport): authorization codes with PKCE, rotating refresh tokens with reuse detection, client credentials, dynamic client registration (RFC 7591) for MCP clients such as Claude, a consent screen, revocation (RFC 7009), discovery (RFC 8414), and resource-bound tokens (RFC 8707).
+
+Access tokens are RS256 JWTs. The signing keys use Laravel Passport's file names, `storage/oauth-private.key` and `storage/oauth-public.key`, so an application moving from PHP can keep its keys.
+
+## Install
+
+```toml
+[dependencies]
+passport = { git = "https://github.com/reusserdesign/laravel-rust-passport", tag = "v0.1.0" }
+```
+
+SQLite is on by default. For MySQL or PostgreSQL, turn off the default features and turn on `database-mysql` or `database-postgres`.
+
+Implement `OAuthUser` for the user model, and register the provider:
+
+```rust
+impl passport::OAuthUser for User {
+    async fn find_oauth_user(id: i64) -> laravel::Result<Option<Self>> {
+        Self::find(id).await
+    }
+}
+
+laravel::Application::configure().with_providers(|providers| {
+    providers.add(passport::Passport::<User>::new());
+});
+```
+
+Passport needs what a new application already has:
+
+- Session authentication and the Inertia middleware in the `web` group.
+- A login page, where guests sign in before the consent screen.
+- A user model with an `i64` ID (the OAuth tables keep `user_id` as a big integer).
+
+To limit who may connect, override `may_connect`. Passport asks when the consent screen opens, when the user approves, and on every request with a token:
+
+```rust
+fn may_connect(&self, _client: &passport::Client) -> bool {
+    self.is_admin
+}
+```
+
+Then create the signing keys and run the migrations, which the provider registers:
+
+```shell
+laravel passport:keys
+laravel migrate
+```
+
+## Configuration
+
+| Variable | Default | |
+| --- | --- | --- |
+| `PASSPORT_PRIVATE_KEY`, `PASSPORT_PUBLIC_KEY` | `storage/oauth-private.key`, `storage/oauth-public.key` | PEM keys, PKCS#8 or PKCS#1. `\n` may be written out. The public key is derived when only the private one is set. |
+| `PASSPORT_ISSUER` | `APP_URL` | The `iss` of tokens and metadata |
+| `PASSPORT_ACCESS_TOKEN_DAYS` | `30` | |
+| `PASSPORT_REFRESH_TOKEN_DAYS` | `60` | |
+| `PASSPORT_REGISTRATION` | `true` | Opens `POST /oauth/register` |
+| `PASSPORT_REDIRECT_DOMAINS` | `https://claude.ai,https://claude.com,http://localhost,http://127.0.0.1` | Origins registered redirect URIs must be on. `*` allows any. |
+| `PASSPORT_CUSTOM_SCHEMES` | none | Schemes native clients may register redirect URIs with, such as `cursor,vscode` |
+
+Lists are separated by commas or spaces. In the `testing` environment without keys, a key is made once per process, so tests and CI need no key files.
+
+Change anything else in `with_config`, such as the scopes (the MCP scopes `mcp:use`, `mcp:read` and `mcp:write` unless changed):
+
+```rust
+.with_config(|config, _| {
+    let passport = config.section_mut::<passport::PassportConfig>();
+    passport.scopes.push(passport::Scope::new("orders", "Read your orders"));
+    passport.purge_after_days = Some(30);
+})
+```
+
+A scope may include others, as `mcp:use` includes `mcp:read` and `mcp:write`: `Scope::new(...).implies([...])`.
+
+## Routes
+
+| Route | Group | |
+| --- | --- | --- |
+| `GET /oauth/authorize` | web | The consent screen, Inertia page `oauth/authorize` |
+| `POST /oauth/authorize` | web, signed in | Approve |
+| `POST /oauth/authorize/deny`, `DELETE /oauth/authorize` | web, signed in | Deny |
+| `GET /oauth/connections`, `DELETE /oauth/connections/{client}` | web, signed in | The user's connected apps |
+| `POST /oauth/token`, `POST /oauth/revoke` | none | Tokens |
+| `POST /oauth/register` | none, 10 a minute | Dynamic client registration |
+| `GET /.well-known/oauth-authorization-server[/{path}]`, `GET /.well-known/jwks.json` | none | Discovery |
+
+Browser clients, such as the MCP Inspector, call the routes outside the `web` group from another origin. Allow `oauth/*`, `.well-known/*` and the MCP routes in the application's CORS settings, with the headers `authorization`, `content-type` and `mcp-*`, and expose `www-authenticate`.
+
+The password and implicit grants are left out: OAuth 2.1 drops both, and Laravel Passport turns them off by default.
+
+### The consent screen
+
+The application renders two Inertia pages:
+
+- `oauth/authorize` gets `client` (`id`, `name`, `logoUri`, `clientUri`, `registered`, `redirectHost`), `scopes` and `includedScopes` (each `{id, description}`), `authToken`, `csrfToken`, `approveUrl` and `denyUrl`.
+- `oauth/authorize-expired`, with a `409`, for a consent screen that went stale.
+
+Approve and deny with native form posts of `_token` and `auth_token`, not Inertia visits, since the answer redirects to the client's site. To approve fewer scopes than the client asked for, such as read-only access, also post them as `scope`.
+
+A client the user already approved for the same scopes goes straight through, unless it asks with `prompt=consent`. Dynamically registered clients always show the consent screen.
+
+### Connected apps
+
+`passport::connections(user_id)` lists the clients a user has connected, with the scopes they hold, for a settings page. `passport::disconnect(user_id, client_id)` ends one at once. The `/oauth/connections` routes do the same as JSON and a `DELETE`.
+
+## Guarding API routes
+
+`TokenGuard` is a request guard for `Authenticate::via`, which lets through requests whose bearer token acts for a user. A client credentials token acts for no user, so check those with `Scopes::all` or `Scopes::any`, which answer `401` without a live token and `403` with `WWW-Authenticate: Bearer error="insufficient_scope"`:
+
+```rust
+use laravel::auth::Authenticate;
+
+routing.api(|route| {
+    route.middleware(Authenticate::via::<passport::TokenGuard<User>>()).group(|route| {
+        route.get("/me", users::me);
+    });
+    route.get("/orders", orders::index).middleware(passport::Scopes::all(["orders"]));
+});
+```
+
+`passport::token(&request)` returns the request's token, and `token.can(scope)` checks a scope, including those a granted scope implies.
+
+## Guarding MCP servers
+
+For an MCP server built with [laravel-mcp](https://github.com/reusserdesign/laravel-mcp-rust), guard its route the same way, set `MCP_AUTHORIZATION_SERVERS` to the application's URL (equal to the tokens' issuer), and check each tool's scope with `passport::mcp::authorize_tool`. Read-only tools need `mcp:read`, others `mcp:write`, and `mcp:use` grants both:
+
+```rust
+laravel_mcp::Mcp::new().web_with("/mcp/app", server.authorize_tools(|tool, request| async move {
+    passport::mcp::authorize_tool(request.http(), &tool.name, tool.is_read_only()).await
+}), |route| {
+    route.middleware(Authenticate::via::<passport::TokenGuard<User>>());
+})
+```
+
+It returns a `403` naming the missing scope, which the model sees. Without an HTTP request, such as over stdio, the call is allowed.
+
+MCP clients name the server they want a token for in the `resource` parameter (RFC 8707). The token's audience is then that URL, and it works only on requests to it, so a token for one MCP server can't reach another. A resource must be a URL on this application.
+
+## Commands
+
+| Command | |
+| --- | --- |
+| `passport:keys [--force]` | Create the signing keys. `--force` replaces them and ends every grant. |
+| `passport:client --name=... [--redirect-uri=...]... [--public] [--client-credentials] [--skip-consent] [--user=ID]` | Create a client. The secret is shown once. |
+| `passport:purge [--days=7]` | Delete expired and revoked codes and tokens. Scheduled daily. |
+| `passport:prune-clients [--days=7] [--force]` | Delete registered clients without a live token. Scheduled weekly. |
+
+## Testing
+
+```shell
+cargo test
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
