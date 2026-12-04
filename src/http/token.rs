@@ -13,7 +13,7 @@ use subtle::ConstantTimeEq as _;
 use crate::config::config;
 use crate::keys::Keys;
 use crate::models::{AccessToken, AuthCode, Client, RefreshToken};
-use crate::tokens::{issue, now, revoke_access_token, revoke_grant, sha256_hex, valid_resource};
+use crate::tokens::{Grant, issue, now, revoke_access_token, revoke_grant, sha256_hex, valid_resource};
 
 /// An OAuth error response ([RFC 6749 §5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2)).
 #[derive(Debug)]
@@ -112,9 +112,9 @@ async fn exchange(
     Ok(issued.map(|issued| no_store(Response::new(Json(issued)))))
 }
 
-type Grant = laravel::Result<Result<crate::tokens::Issued, OAuthError>>;
+type Granted = laravel::Result<Result<crate::tokens::Issued, OAuthError>>;
 
-async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) -> Grant {
+async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) -> Granted {
     if !client.has_grant_type("authorization_code") {
         return Ok(Err(unauthorized_client()));
     }
@@ -170,19 +170,15 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
         Ok(resource) => resource,
         Err(error) => return Ok(Err(error)),
     };
-    let refresh = client.has_grant_type("refresh_token");
-    Ok(Ok(issue(
-        keys,
-        client,
-        Some(record.user_id),
-        record.scopes.0,
+    let grant = Grant {
         resource,
-        refresh,
-    )
-    .await?))
+        refresh: client.has_grant_type("refresh_token"),
+        ..Grant::new(client, Some(record.user_id), record.scopes.0)
+    };
+    Ok(Ok(issue(keys, grant).await?))
 }
 
-async fn refresh_token(client: &Client, input: &TokenRequest, keys: &Keys) -> Grant {
+async fn refresh_token(client: &Client, input: &TokenRequest, keys: &Keys) -> Granted {
     if !client.has_grant_type("refresh_token") {
         return Ok(Err(unauthorized_client()));
     }
@@ -243,10 +239,15 @@ async fn refresh_token(client: &Client, input: &TokenRequest, keys: &Keys) -> Gr
     }
     revoke_access_token(&access.id).await?;
 
-    Ok(Ok(issue(keys, client, access.user_id, scopes, resource, true).await?))
+    let grant = Grant {
+        resource,
+        refresh: true,
+        ..Grant::new(client, access.user_id, scopes)
+    };
+    Ok(Ok(issue(keys, grant).await?))
 }
 
-async fn client_credentials(client: &Client, input: &TokenRequest, keys: &Keys) -> Grant {
+async fn client_credentials(client: &Client, input: &TokenRequest, keys: &Keys) -> Granted {
     if !client.confidential() || !client.has_grant_type("client_credentials") {
         return Ok(Err(unauthorized_client()));
     }
@@ -271,7 +272,11 @@ async fn client_credentials(client: &Client, input: &TokenRequest, keys: &Keys) 
         Ok(resource) => resource,
         Err(error) => return Ok(Err(error)),
     };
-    Ok(Ok(issue(keys, client, None, scopes, resource, false).await?))
+    let grant = Grant {
+        resource,
+        ..Grant::new(client, None, scopes)
+    };
+    Ok(Ok(issue(keys, grant).await?))
 }
 
 /// The resource the new token is for: the one the grant is bound to, which a token request may

@@ -7,6 +7,7 @@
 //!
 //! PASSPORT_ACCESS_TOKEN_DAYS=30
 //! PASSPORT_REFRESH_TOKEN_DAYS=60
+//! PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS=365
 //!
 //! # Dynamic client registration, which MCP clients such as Claude use to connect.
 //! PASSPORT_REGISTRATION=true
@@ -39,6 +40,8 @@ pub struct PassportConfig {
     pub public_key: Option<String>,
     pub access_token_lifetime: SignedDuration,
     pub refresh_token_lifetime: SignedDuration,
+    /// How long personal access tokens last. Read from `PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS`.
+    pub personal_access_token_lifetime: SignedDuration,
     pub auth_code_lifetime: SignedDuration,
     /// The scopes clients may ask for.
     pub scopes: Vec<Scope>,
@@ -117,6 +120,7 @@ impl PassportConfig {
                 .map(|key| key.replace("\\n", "\n")),
             access_token_lifetime: days(env.get("PASSPORT_ACCESS_TOKEN_DAYS").unwrap_or(30)),
             refresh_token_lifetime: days(env.get("PASSPORT_REFRESH_TOKEN_DAYS").unwrap_or(60)),
+            personal_access_token_lifetime: days(env.get("PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS").unwrap_or(365)),
             auth_code_lifetime: SignedDuration::from_mins(10),
             scopes: Scope::mcp(),
             default_scopes: Vec::new(),

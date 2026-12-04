@@ -31,10 +31,12 @@ pub struct Token {
 }
 
 impl Token {
-    /// Whether the token grants `scope`, directly or through a scope that includes it.
+    /// Whether the token grants `scope`, directly, through a scope that includes it, or through
+    /// [`ALL_SCOPES`](crate::ALL_SCOPES).
     #[must_use]
     pub fn can(&self, scope: &str) -> bool {
-        config().expand(&self.scopes).iter().any(|granted| granted == scope)
+        self.scopes.iter().any(|granted| granted == crate::ALL_SCOPES)
+            || config().expand(&self.scopes).iter().any(|granted| granted == scope)
     }
 
     #[must_use]

@@ -63,7 +63,11 @@ pub async fn connections(user_id: i64) -> laravel::Result<Vec<Connection>> {
 
     let mut connections = Vec::new();
     for (client_id, (scopes, connected_at)) in by_client {
-        let Some(client) = Client::find(client_id).await? else {
+        // Personal access tokens are the user's own, which `tokens` lists.
+        let Some(client) = Client::find(client_id)
+            .await?
+            .filter(|client| !client.has_grant_type(crate::PERSONAL_ACCESS))
+        else {
             continue;
         };
         connections.push(Connection {

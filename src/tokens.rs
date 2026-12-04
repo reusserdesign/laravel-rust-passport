@@ -20,6 +20,9 @@ pub(crate) struct Issued {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     pub scope: String,
+    /// The access token's record.
+    #[serde(skip)]
+    pub record: AccessToken,
 }
 
 /// A random secret for a code or token: 64 letters and digits, about 380 bits.
@@ -74,26 +77,56 @@ pub(crate) fn resource_of(request: &laravel::http::Request) -> String {
     format!("{}{}", app_url(), request.path().trim_end_matches('/'))
 }
 
-/// Issue an access token for `client`, acting for `user_id` (or for itself when `None`), with a
-/// refresh token when `refresh` is set.
-pub(crate) async fn issue(
-    keys: &Keys,
-    client: &Client,
-    user_id: Option<i64>,
-    scopes: Vec<String>,
-    resource: Option<String>,
-    refresh: bool,
-) -> laravel::Result<Issued> {
+/// What a new access token is for.
+pub(crate) struct Grant<'a> {
+    pub client: &'a Client,
+    /// The user the token acts for, or `None` for the client itself.
+    pub user_id: Option<i64>,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    /// Whether a refresh token comes with it.
+    pub refresh: bool,
+    /// A personal access token's name.
+    pub name: Option<String>,
+    /// How long the token lasts, the access token lifetime unless set.
+    pub lifetime: Option<SignedDuration>,
+}
+
+impl<'a> Grant<'a> {
+    pub(crate) const fn new(client: &'a Client, user_id: Option<i64>, scopes: Vec<String>) -> Self {
+        Self {
+            client,
+            user_id,
+            scopes,
+            resource: None,
+            refresh: false,
+            name: None,
+            lifetime: None,
+        }
+    }
+}
+
+/// Issue an access token for `grant`, with a refresh token when it asks for one.
+pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issued> {
     let settings = config();
+    let Grant {
+        client,
+        user_id,
+        scopes,
+        resource,
+        refresh,
+        name,
+        lifetime,
+    } = grant;
     let id = laravel::str::random(80);
     let issued_at = now();
-    let expires_at = after(settings.access_token_lifetime);
+    let expires_at = after(lifetime.unwrap_or(settings.access_token_lifetime));
 
-    create!(AccessToken {
+    let record = create!(AccessToken {
         id: id.clone(),
         user_id: user_id,
         client_id: client.id,
-        name: None::<String>,
+        name: name,
         scopes: Json(scopes.clone()),
         resource: resource.clone(),
         expires_at: expires_at,
@@ -133,6 +166,7 @@ pub(crate) async fn issue(
         access_token: keys.sign(&claims)?,
         refresh_token,
         scope: scopes.join(" "),
+        record,
     })
 }
 

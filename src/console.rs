@@ -51,7 +51,7 @@ impl MakeKeys {
 pub struct MakeClient {
     /// The client's name, which the consent screen shows.
     #[arg(long)]
-    name: String,
+    name: Option<String>,
     /// A URI the client may redirect users back to. Repeat it for several.
     #[arg(long = "redirect-uri")]
     redirect_uris: Vec<String>,
@@ -62,6 +62,9 @@ pub struct MakeClient {
     /// A client that gets tokens for itself with the client credentials grant, not for users.
     #[arg(long)]
     client_credentials: bool,
+    /// The client personal access tokens belong to.
+    #[arg(long, conflicts_with_all = ["client_credentials", "redirect_uris"])]
+    personal: bool,
     /// Approve users' requests without a consent screen, for the application's own clients.
     #[arg(long)]
     skip_consent: bool,
@@ -73,12 +76,22 @@ pub struct MakeClient {
 #[laravel::console::command]
 impl MakeClient {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        let grant_types: Vec<String> = if self.client_credentials {
+        let name = match (self.name.filter(|name| !name.trim().is_empty()), self.personal) {
+            (Some(name), _) => name,
+            (None, true) => "Personal Access Client".to_owned(),
+            (None, false) => {
+                console.error("A client needs a --name.");
+                return Ok(1);
+            }
+        };
+        let grant_types: Vec<String> = if self.personal {
+            vec![crate::PERSONAL_ACCESS.into()]
+        } else if self.client_credentials {
             vec!["client_credentials".into()]
         } else {
             vec!["authorization_code".into(), "refresh_token".into()]
         };
-        if !self.client_credentials && self.redirect_uris.is_empty() {
+        if !self.personal && !self.client_credentials && self.redirect_uris.is_empty() {
             console.error("A client that signs users in needs at least one --redirect-uri.");
             return Ok(1);
         }
@@ -87,14 +100,15 @@ impl MakeClient {
             return Ok(1);
         }
 
-        let secret = (!self.public).then(crate::tokens::secret);
+        // The personal access client authenticates nowhere, so it keeps no secret.
+        let secret = (!self.public && !self.personal).then(crate::tokens::secret);
         let hash = match &secret {
             Some(secret) => Some(laravel::hash::make(secret).await?),
             None => None,
         };
         let client = create!(Client {
             user_id: self.user,
-            name: self.name,
+            name: name,
             secret: hash,
             redirect_uris: Json(self.redirect_uris),
             grant_types: Json(grant_types),
