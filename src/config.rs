@@ -55,6 +55,11 @@ pub struct PassportConfig {
     /// Days after which revoked and expired tokens and codes are deleted daily, or `None` to
     /// keep them.
     pub purge_after_days: Option<i64>,
+    /// The name of the API cookie [`CreateFreshApiToken`](crate::CreateFreshApiToken) sets.
+    pub cookie: String,
+    /// Accept the API cookie without the CSRF token. Only set it when the cookie can't come from
+    /// another site, such as with `SameSite=Strict`.
+    pub ignore_csrf_token: bool,
     /// Days after which dynamically registered clients that hold no live token are deleted
     /// weekly, or `None` to keep them.
     pub prune_registered_clients_after_days: Option<i64>,
@@ -149,6 +154,8 @@ impl PassportConfig {
             },
             purge_after_days: Some(7),
             prune_registered_clients_after_days: Some(7),
+            cookie: "laravel_token".to_owned(),
+            ignore_csrf_token: false,
         }
     }
 

@@ -56,6 +56,7 @@
 
 mod config;
 mod console;
+mod cookie;
 mod guard;
 mod http;
 mod keys;
@@ -67,6 +68,7 @@ mod tokens;
 mod user;
 
 pub use config::{PassportConfig, RegistrationConfig, Scope};
+pub use cookie::CreateFreshApiToken;
 pub use guard::{Scopes, Token, TokenGuard, token};
 pub use http::connections::{Connection, connections, disconnect};
 pub use http::device::DEVICE_CODE;

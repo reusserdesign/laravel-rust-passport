@@ -102,6 +102,7 @@ pub fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) 
         .with_middleware(|middleware, _| {
             middleware.web(|web| {
                 web.append(laravel::inertia::middleware(HandleInertiaRequests));
+                web.append(passport::CreateFreshApiToken::<User>::new());
             });
         })
         .with_routing(|routing, _| {

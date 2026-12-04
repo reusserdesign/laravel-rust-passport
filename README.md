@@ -143,6 +143,20 @@ let token = passport::create_token(user.id, "Deploy script", ["orders"]).await?;
 
 A token takes registered scopes, or `passport::ALL_SCOPES` (`*`), which grants every scope and which only personal access tokens may hold. It lasts `PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS` and has no refresh token. `passport::tokens(user_id)` lists a user's live tokens for a settings page, and `passport::revoke_token(user_id, id)` revokes one. They aren't among the user's `passport::connections`.
 
+### The application's own JavaScript
+
+An application's front end can call its own API without handling tokens. Add `CreateFreshApiToken` to the `web` group:
+
+```rust
+.with_middleware(|middleware, _| {
+    middleware.web(|web| {
+        web.append(passport::CreateFreshApiToken::<User>::new());
+    });
+})
+```
+
+It gives a signed-in user's browser an encrypted `laravel_token` cookie on each `GET`, lasting as long as a session. `TokenGuard` and `Scopes` accept the cookie when the request also carries the session's CSRF token in an `X-CSRF-TOKEN` header, or in the `X-XSRF-TOKEN` header that Axios sends from the `XSRF-TOKEN` cookie, so another site can't use it. Such a request acts for the user with every scope, and its token's `transient` is set. `PassportConfig::cookie` renames the cookie, and `ignore_csrf_token` drops the CSRF check.
+
 ## Guarding MCP servers
 
 For an MCP server built with [laravel-mcp](https://github.com/reusserdesign/laravel-mcp-rust), guard its route the same way, set `MCP_AUTHORIZATION_SERVERS` to the application's URL (equal to the tokens' issuer), and check each tool's scope with `passport::mcp::authorize_tool`. Read-only tools need `mcp:read`, others `mcp:write`, and `mcp:use` grants both:

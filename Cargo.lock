@@ -2575,10 +2575,12 @@ name = "passport"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "hmac",
  "laravel-rust",
  "rsa",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "subtle",
  "tokio",

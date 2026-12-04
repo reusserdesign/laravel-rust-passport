@@ -20,14 +20,19 @@ use crate::tokens::{now, resource_of};
 /// A live access token, as a request presented it.
 #[derive(Clone, Debug, Serialize)]
 pub struct Token {
+    /// The access token's record ID, empty for the API cookie.
     pub id: String,
-    pub client_id: Uuid,
+    /// The client the token was issued to, `None` for the API cookie.
+    pub client_id: Option<Uuid>,
     /// The user the token acts for, or `None` for a client acting for itself.
     pub user_id: Option<i64>,
     pub scopes: Vec<String>,
     /// The resource the token is bound to, such as an MCP server's URL.
     pub resource: Option<String>,
     pub expires_at: Timestamp,
+    /// Whether this is the API cookie of the application's own JavaScript, which has every scope
+    /// and no record.
+    pub transient: bool,
 }
 
 impl Token {
@@ -46,7 +51,9 @@ impl Token {
 }
 
 /// The access token in the request's `Authorization: Bearer` header, if it's signed by this
-/// server, current, and not revoked, and its client is still active.
+/// server, current, and not revoked, and its client is still active. Without one, the API cookie
+/// [`CreateFreshApiToken`](crate::CreateFreshApiToken) sets, when the request also carries the
+/// session's CSRF token.
 ///
 /// # Errors
 ///
@@ -55,9 +62,9 @@ pub async fn token(request: &Request) -> laravel::Result<Option<Token>> {
     Ok(live_token(request).await?.map(|(token, _)| token))
 }
 
-async fn live_token(request: &Request) -> laravel::Result<Option<(Token, Client)>> {
+async fn live_token(request: &Request) -> laravel::Result<Option<(Token, Option<Client>)>> {
     let Some(bearer) = request.bearer_token() else {
-        return Ok(None);
+        return Ok(crate::cookie::cookie_token(request)?.map(|token| (token, None)));
     };
     let keys = laravel::resolve::<Keys>().await?;
     let Some(claims) = keys.verify(bearer, now().as_second()) else {
@@ -87,13 +94,14 @@ async fn live_token(request: &Request) -> laravel::Result<Option<(Token, Client)
     };
     let token = Token {
         id: record.id,
-        client_id: record.client_id,
+        client_id: Some(record.client_id),
         user_id: record.user_id,
         scopes: record.scopes.0,
         resource: record.resource,
         expires_at: record.expires_at,
+        transient: false,
     };
-    Ok(Some((token, client)))
+    Ok(Some((token, Some(client))))
 }
 
 /// The request guard for routes that take access tokens, for the application's user model `U`.
@@ -132,7 +140,7 @@ impl<U: OAuthUser> RequestGuard for TokenGuard<U> {
         };
         Ok(U::find_oauth_user(user_id)
             .await?
-            .filter(|user| user.may_connect(&client)))
+            .filter(|user| client.as_ref().is_none_or(|client| user.may_connect(client))))
     }
 }
 
