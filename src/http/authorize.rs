@@ -33,21 +33,24 @@ const MAX_PENDING: usize = 5;
 const PENDING_LIFETIME: i64 = 3600;
 
 /// An authorization request the user is looking at.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Pending {
-    token: String,
-    user_id: i64,
-    client_id: String,
-    redirect_uri: String,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Pending {
+    pub token: String,
+    pub user_id: i64,
+    pub client_id: String,
+    pub redirect_uri: String,
     /// Whether the request named its redirect URI, which the token request must then repeat.
-    explicit_redirect: bool,
-    scopes: Vec<String>,
-    state: Option<String>,
-    code_challenge: Option<String>,
-    code_challenge_method: Option<String>,
+    pub explicit_redirect: bool,
+    pub scopes: Vec<String>,
+    pub state: Option<String>,
+    pub code_challenge: Option<String>,
+    pub code_challenge_method: Option<String>,
     #[serde(default)]
-    resource: Option<String>,
-    created_at: i64,
+    pub resource: Option<String>,
+    /// The device code a device flow's consent screen approves.
+    #[serde(default)]
+    pub device_code_id: Option<String>,
+    pub created_at: i64,
 }
 
 /// Why an authorization request can't go on.
@@ -134,6 +137,25 @@ pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
     }
 
     remember(&request, pending.clone())?;
+    consent_screen(
+        &request,
+        &client,
+        &pending,
+        props! {
+            "approveUrl" => laravel::url::to("/oauth/authorize"),
+            "denyUrl" => laravel::url::to("/oauth/authorize/deny"),
+        },
+    )
+}
+
+/// The `oauth/authorize` page for a pending request, with `extra` added to the props every
+/// consent screen has.
+pub(crate) fn consent_screen(
+    request: &Request,
+    client: &Client,
+    pending: &Pending,
+    extra: inertia::Props,
+) -> laravel::Result<Response> {
     let settings = config();
     let describe = |ids: &[String]| {
         ids.iter()
@@ -144,33 +166,47 @@ pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
         .ok()
         .map(|url| url.host_str().map_or_else(|| url.scheme().to_owned(), str::to_owned));
 
-    Ok(Response::new(inertia::render(
-        "oauth/authorize",
-        props! {
-            "client" => json!({
-                "id": client.id.to_string(),
-                "name": client.name,
-                "logoUri": client.logo_uri,
-                "clientUri": client.client_uri,
-                "registered": client.registered,
-                "redirectHost": redirect_host,
-            }),
-            "scopes" => describe(&pending.scopes),
-            "includedScopes" => describe(&settings.expand(&pending.scopes)),
-            "authToken" => pending.token,
-            "csrfToken" => request.session()?.token(),
-            "approveUrl" => laravel::url::to("/oauth/authorize"),
-            "denyUrl" => laravel::url::to("/oauth/authorize/deny"),
-        },
-    )))
+    let mut props = props! {
+        "client" => json!({
+            "id": client.id.to_string(),
+            "name": client.name,
+            "logoUri": client.logo_uri,
+            "clientUri": client.client_uri,
+            "registered": client.registered,
+            "redirectHost": redirect_host,
+        }),
+        "scopes" => describe(&pending.scopes),
+        "includedScopes" => describe(&settings.expand(&pending.scopes)),
+        "authToken" => pending.token.clone(),
+        "csrfToken" => request.session()?.token(),
+    };
+    for (key, value) in extra {
+        props.insert(key, value);
+    }
+    Ok(Response::new(inertia::render("oauth/authorize", props)))
 }
 
 #[laravel::input]
 pub struct Decision {
-    auth_token: Option<String>,
+    pub(crate) auth_token: Option<String>,
     /// Narrower scopes than the client asked for, separated by spaces, such as `mcp:read` when
     /// the user approves read-only access.
-    scope: Option<String>,
+    pub(crate) scope: Option<String>,
+}
+
+/// The scopes the user approved: those the client asked for, or narrower ones the consent
+/// screen posted as `scope`. `None` when the user chose a scope the client didn't ask for.
+pub(crate) fn chosen_scopes(asked: &[String], chosen: Option<&str>) -> Option<Vec<String>> {
+    let chosen: Vec<String> = chosen
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if chosen.is_empty() {
+        return Some(asked.to_vec());
+    }
+    let allowed = config().expand(asked);
+    chosen.iter().all(|scope| allowed.contains(scope)).then_some(chosen)
 }
 
 /// `POST /oauth/authorize`: the user approves. A native form post, not an Inertia visit, since
@@ -181,6 +217,7 @@ pub async fn approve<U: OAuthUser>(user: Authenticated<U>, request: Request) -> 
         &request,
         decision.auth_token.as_deref().unwrap_or_default(),
         user.auth_id(),
+        false,
     )?
     else {
         return expired();
@@ -192,24 +229,11 @@ pub async fn approve<U: OAuthUser>(user: Authenticated<U>, request: Request) -> 
         return Err(laravel::abort_with(403, "You can't connect this application."));
     }
 
-    let scopes = match decision
-        .scope
-        .as_deref()
-        .map(str::trim)
-        .filter(|scope| !scope.is_empty())
-    {
-        None => pending.scopes.clone(),
-        Some(chosen) => {
-            let allowed = config().expand(&pending.scopes);
-            let chosen: Vec<String> = chosen.split_whitespace().map(str::to_owned).collect();
-            if chosen.iter().any(|scope| !allowed.contains(scope)) {
-                return Err(laravel::abort_with(
-                    400,
-                    "Only scopes the client asked for can be approved.",
-                ));
-            }
-            chosen
-        }
+    let Some(scopes) = chosen_scopes(&pending.scopes, decision.scope.as_deref()) else {
+        return Err(laravel::abort_with(
+            400,
+            "Only scopes the client asked for can be approved.",
+        ));
     };
     approve_pending(&request, &pending, scopes).await
 }
@@ -221,6 +245,7 @@ pub async fn deny<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
         &request,
         decision.auth_token.as_deref().unwrap_or_default(),
         user.auth_id(),
+        false,
     )?
     else {
         return expired();
@@ -236,7 +261,7 @@ pub async fn deny<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
     away(&request, &url)
 }
 
-fn expired() -> laravel::Result<Response> {
+pub(crate) fn expired() -> laravel::Result<Response> {
     Ok(Response::new(inertia::render("oauth/authorize-expired", props! {})).with_status(409))
 }
 
@@ -396,6 +421,7 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
         code_challenge,
         code_challenge_method,
         resource,
+        device_code_id: None,
         created_at: now().as_second(),
     })
 }
@@ -449,7 +475,7 @@ pub(crate) fn redirect_matches(registered: &str, requested: &str) -> bool {
         && registered.query() == requested.query()
 }
 
-fn remember(request: &Request, pending: Pending) -> laravel::Result<()> {
+pub(crate) fn remember(request: &Request, pending: Pending) -> laravel::Result<()> {
     let session = request.session()?;
     let cutoff = now().as_second() - PENDING_LIFETIME;
     let mut all: Vec<Pending> = session.get(PENDING).unwrap_or_default();
@@ -461,15 +487,14 @@ fn remember(request: &Request, pending: Pending) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Take the pending request behind a consent screen's `token`, if it's still live and belongs to
-/// `user_id`.
-fn take(request: &Request, token: &str, user_id: i64) -> laravel::Result<Option<Pending>> {
+/// Take the pending request behind a consent screen's `token`, if it's still live, belongs to
+/// `user_id`, and is for a device when `device` is set, or else for a redirect.
+pub(crate) fn take(request: &Request, token: &str, user_id: i64, device: bool) -> laravel::Result<Option<Pending>> {
     let session = request.session()?;
     let mut all: Vec<Pending> = session.get(PENDING).unwrap_or_default();
-    let Some(index) = all
-        .iter()
-        .position(|pending| bool::from(pending.token.as_bytes().ct_eq(token.as_bytes())))
-    else {
+    let Some(index) = all.iter().position(|pending| {
+        bool::from(pending.token.as_bytes().ct_eq(token.as_bytes())) && pending.device_code_id.is_some() == device
+    }) else {
         return Ok(None);
     };
     let pending = all.remove(index);

@@ -25,7 +25,7 @@ pub(crate) struct OAuthError {
 }
 
 impl OAuthError {
-    const fn new(error: &'static str, description: &'static str) -> Self {
+    pub(crate) const fn new(error: &'static str, description: &'static str) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             error,
@@ -43,11 +43,11 @@ impl OAuthError {
         }
     }
 
-    const fn invalid_grant(description: &'static str) -> Self {
+    pub(crate) const fn invalid_grant(description: &'static str) -> Self {
         Self::new("invalid_grant", description)
     }
 
-    fn into_response(self) -> Response {
+    pub(crate) fn into_response(self) -> Response {
         let response = no_store(
             Response::new(Json(
                 json!({ "error": self.error, "error_description": self.description }),
@@ -61,7 +61,7 @@ impl OAuthError {
     }
 }
 
-fn no_store(response: Response) -> Response {
+pub(crate) fn no_store(response: Response) -> Response {
     response
         .with_header("cache-control", "no-store")
         .with_header("pragma", "no-cache")
@@ -70,15 +70,16 @@ fn no_store(response: Response) -> Response {
 #[laravel::input]
 #[derive(Default)]
 pub struct TokenRequest {
-    grant_type: Option<String>,
-    client_id: Option<String>,
-    client_secret: Option<String>,
-    code: Option<String>,
-    redirect_uri: Option<String>,
-    code_verifier: Option<String>,
-    refresh_token: Option<String>,
-    scope: Option<String>,
-    resource: Option<String>,
+    pub(crate) grant_type: Option<String>,
+    pub(crate) client_id: Option<String>,
+    pub(crate) client_secret: Option<String>,
+    pub(crate) code: Option<String>,
+    pub(crate) redirect_uri: Option<String>,
+    pub(crate) code_verifier: Option<String>,
+    pub(crate) refresh_token: Option<String>,
+    pub(crate) device_code: Option<String>,
+    pub(crate) scope: Option<String>,
+    pub(crate) resource: Option<String>,
 }
 
 /// `POST /oauth/token`
@@ -103,6 +104,7 @@ async fn exchange(
         Some("authorization_code") => authorization_code(&client, input, keys).await?,
         Some("refresh_token") => refresh_token(&client, input, keys).await?,
         Some("client_credentials") => client_credentials(&client, input, keys).await?,
+        Some(super::device::DEVICE_CODE) => super::device::exchange(&client, input, keys).await?,
         Some(_) => Err(OAuthError::new(
             "unsupported_grant_type",
             "The grant type isn't supported.",
@@ -112,7 +114,7 @@ async fn exchange(
     Ok(issued.map(|issued| no_store(Response::new(Json(issued)))))
 }
 
-type Granted = laravel::Result<Result<crate::tokens::Issued, OAuthError>>;
+pub(crate) type Granted = laravel::Result<Result<crate::tokens::Issued, OAuthError>>;
 
 async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) -> Granted {
     if !client.has_grant_type("authorization_code") {
@@ -251,23 +253,10 @@ async fn client_credentials(client: &Client, input: &TokenRequest, keys: &Keys) 
     if !client.confidential() || !client.has_grant_type("client_credentials") {
         return Ok(Err(unauthorized_client()));
     }
-    let settings = config();
-    let mut scopes: Vec<String> = input
-        .scope
-        .as_deref()
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
-    if scopes.iter().any(|scope| settings.scope(scope).is_none()) {
-        return Ok(Err(OAuthError::new(
-            "invalid_scope",
-            "The request asks for a scope that doesn't exist.",
-        )));
-    }
-    if scopes.is_empty() {
-        scopes.clone_from(&settings.default_scopes);
-    }
+    let scopes = match requested_scopes(input.scope.as_deref()) {
+        Ok(scopes) => scopes,
+        Err(error) => return Ok(Err(error)),
+    };
     let resource = match bound_resource(None, input) {
         Ok(resource) => resource,
         Err(error) => return Ok(Err(error)),
@@ -277,6 +266,27 @@ async fn client_credentials(client: &Client, input: &TokenRequest, keys: &Keys) 
         ..Grant::new(client, None, scopes)
     };
     Ok(Ok(issue(keys, grant).await?))
+}
+
+/// The scopes a token request asks for, each a registered one, or the default scopes when it
+/// names none.
+pub(crate) fn requested_scopes(scope: Option<&str>) -> Result<Vec<String>, OAuthError> {
+    let settings = config();
+    let scopes: Vec<String> = scope
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    if scopes.iter().any(|scope| settings.scope(scope).is_none()) {
+        return Err(OAuthError::new(
+            "invalid_scope",
+            "The request asks for a scope that doesn't exist.",
+        ));
+    }
+    if scopes.is_empty() {
+        return Ok(settings.default_scopes);
+    }
+    Ok(scopes)
 }
 
 /// The resource the new token is for: the one the grant is bound to, which a token request may
@@ -299,7 +309,7 @@ fn bound_resource(granted: Option<&str>, input: &TokenRequest) -> Result<Option<
     }
 }
 
-fn unauthorized_client() -> OAuthError {
+pub(crate) fn unauthorized_client() -> OAuthError {
     OAuthError::new("unauthorized_client", "The client may not use this grant type.")
 }
 

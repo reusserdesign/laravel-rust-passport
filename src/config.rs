@@ -43,6 +43,10 @@ pub struct PassportConfig {
     /// How long personal access tokens last. Read from `PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS`.
     pub personal_access_token_lifetime: SignedDuration,
     pub auth_code_lifetime: SignedDuration,
+    /// How long a device's user has to approve it.
+    pub device_code_lifetime: SignedDuration,
+    /// How often a device may ask whether it's been approved.
+    pub device_polling_interval: SignedDuration,
     /// The scopes clients may ask for.
     pub scopes: Vec<Scope>,
     /// The scopes a token gets when its request names none.
@@ -122,6 +126,8 @@ impl PassportConfig {
             refresh_token_lifetime: days(env.get("PASSPORT_REFRESH_TOKEN_DAYS").unwrap_or(60)),
             personal_access_token_lifetime: days(env.get("PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS").unwrap_or(365)),
             auth_code_lifetime: SignedDuration::from_mins(10),
+            device_code_lifetime: SignedDuration::from_mins(10),
+            device_polling_interval: SignedDuration::from_secs(5),
             scopes: Scope::mcp(),
             default_scopes: Vec::new(),
             registration: RegistrationConfig {

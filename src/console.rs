@@ -6,7 +6,7 @@ use laravel::model::create;
 use laravel::time::{SignedDuration, Timestamp};
 
 use crate::keys::{Keys, PRIVATE_KEY_FILE, PUBLIC_KEY_FILE};
-use crate::models::{AccessToken, AuthCode, Client, RefreshToken};
+use crate::models::{AccessToken, AuthCode, Client, DeviceCode, RefreshToken};
 use crate::tokens::now;
 
 /// Create the RSA keys that sign access tokens, in `storage/oauth-private.key` and
@@ -65,6 +65,10 @@ pub struct MakeClient {
     /// The client personal access tokens belong to.
     #[arg(long, conflicts_with_all = ["client_credentials", "redirect_uris"])]
     personal: bool,
+    /// A client for devices without a browser, such as a TV or a CLI, that use the device
+    /// authorization grant.
+    #[arg(long, conflicts_with_all = ["client_credentials", "personal", "redirect_uris"])]
+    device: bool,
     /// Approve users' requests without a consent screen, for the application's own clients.
     #[arg(long)]
     skip_consent: bool,
@@ -86,12 +90,14 @@ impl MakeClient {
         };
         let grant_types: Vec<String> = if self.personal {
             vec![crate::PERSONAL_ACCESS.into()]
+        } else if self.device {
+            vec![crate::DEVICE_CODE.into(), "refresh_token".into()]
         } else if self.client_credentials {
             vec!["client_credentials".into()]
         } else {
             vec!["authorization_code".into(), "refresh_token".into()]
         };
-        if !self.personal && !self.client_credentials && self.redirect_uris.is_empty() {
+        if !self.personal && !self.device && !self.client_credentials && self.redirect_uris.is_empty() {
             console.error("A client that signs users in needs at least one --redirect-uri.");
             return Ok(1);
         }
@@ -151,7 +157,11 @@ pub(crate) async fn purge(days: i64) -> laravel::Result<(u64, u64, u64)> {
     let codes = AuthCode::query()
         .filter(AuthCode::expires_at.lt(cutoff))
         .delete()
-        .await?;
+        .await?
+        + DeviceCode::query()
+            .filter(DeviceCode::expires_at.lt(cutoff))
+            .delete()
+            .await?;
 
     // An access token stays while a refresh token can still replace it.
     let refreshable = RefreshToken::query()
@@ -253,6 +263,10 @@ async fn delete_client(client: Client) -> laravel::Result<()> {
         .await?;
     AuthCode::query()
         .filter(AuthCode::client_id.eq(client.id))
+        .delete()
+        .await?;
+    DeviceCode::query()
+        .filter(DeviceCode::client_id.eq(client.id))
         .delete()
         .await?;
     client.delete().await?;

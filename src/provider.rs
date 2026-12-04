@@ -10,7 +10,7 @@ use laravel::http::middleware::Throttle;
 
 use crate::console::{MakeClient, MakeKeys, PruneClients, Purge};
 use crate::guard::TokenGuard;
-use crate::http::{authorize, connections, metadata, register, token};
+use crate::http::{authorize, connections, device, metadata, register, token};
 use crate::keys::Keys;
 use crate::{OAuthUser, PassportConfig};
 
@@ -25,7 +25,10 @@ use crate::{OAuthUser, PassportConfig};
 /// | `POST /oauth/authorize` | `web`, signed in | Approve |
 /// | `POST /oauth/authorize/deny`, `DELETE /oauth/authorize` | `web`, signed in | Deny |
 /// | `GET /oauth/connections`, `DELETE /oauth/connections/{client}` | `web`, signed in | Connected apps |
+/// | `GET /oauth/device`, `GET /oauth/device/authorize` | `web`, signed in | A device's code, `oauth/device`, then its consent screen |
+/// | `POST /oauth/device/authorize`, `POST /oauth/device/authorize/deny`, `DELETE /oauth/device/authorize` | `web`, signed in | Approve or deny a device |
 /// | `POST /oauth/token`, `POST /oauth/revoke` | none | Tokens |
+/// | `POST /oauth/device/code` | none | A device starts the device flow |
 /// | `POST /oauth/register` | none | Dynamic client registration |
 /// | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/jwks.json` | none | Discovery |
 pub struct Passport<U> {
@@ -94,6 +97,15 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
                 route.delete("/oauth/authorize", authorize::deny::<U>);
                 route.get("/oauth/connections", connections::index::<U>);
                 route.delete("/oauth/connections/{client}", connections::destroy::<U>);
+                route.get("/oauth/device", device::show);
+                // Each user may try 10 codes a minute, so guessing one takes far longer than it
+                // lives.
+                route
+                    .get("/oauth/device/authorize", device::show_authorization::<U>)
+                    .middleware(Throttle::per_minute(10).bucket("passport.device"));
+                route.post("/oauth/device/authorize", device::approve::<U>);
+                route.post("/oauth/device/authorize/deny", device::deny::<U>);
+                route.delete("/oauth/device/authorize", device::deny::<U>);
             });
         });
 
@@ -103,6 +115,9 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
             // a few addresses, and codes and refresh tokens are too long to guess.
             route.post("/oauth/token", token::store);
             route.post("/oauth/revoke", token::revoke);
+            route
+                .post("/oauth/device/code", device::store)
+                .middleware(Throttle::per_minute(30).bucket("passport.device.code"));
             if registration {
                 route
                     .post("/oauth/register", register::store)

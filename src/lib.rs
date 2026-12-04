@@ -1,7 +1,7 @@
 //! An OAuth 2 authorization server for Laravel for Rust, after Laravel Passport: authorization
 //! codes with PKCE, rotating refresh tokens, client credentials, dynamic client registration for
-//! MCP clients such as Claude, a consent screen, revocation, discovery, and personal access
-//! tokens.
+//! MCP clients such as Claude, the device authorization grant, a consent screen, revocation,
+//! discovery, and personal access tokens.
 //!
 //! Register [`Passport`] with the application's providers and implement [`OAuthUser`] for the
 //! user model. Then protect API routes with [`TokenGuard`]:
@@ -69,6 +69,7 @@ mod user;
 pub use config::{PassportConfig, RegistrationConfig, Scope};
 pub use guard::{Scopes, Token, TokenGuard, token};
 pub use http::connections::{Connection, connections, disconnect};
+pub use http::device::DEVICE_CODE;
 pub use http::metadata::authorization_server_metadata;
 pub use keys::Keys;
 pub use models::Client;

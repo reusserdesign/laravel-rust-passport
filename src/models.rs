@@ -1,4 +1,5 @@
-//! The OAuth tables: clients, authorization codes, access tokens, and refresh tokens.
+//! The OAuth tables: clients, authorization codes, device codes, access tokens, and refresh
+//! tokens.
 
 use laravel::db::Json;
 use laravel::model::model;
@@ -104,5 +105,25 @@ pub struct RefreshToken {
     pub access_token_id: String,
     #[default]
     pub revoked: bool,
+    pub expires_at: Timestamp,
+}
+
+/// A device's pending authorization, in the device authorization grant
+/// ([RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628)).
+#[model(table = "oauth_device_codes")]
+pub struct DeviceCode {
+    /// The SHA-256 hash of the device code the device polls with.
+    pub id: String,
+    /// The user who approved the device, once one has.
+    pub user_id: Option<i64>,
+    pub client_id: Uuid,
+    /// What the user types in: eight letters, kept without the dash shown between its halves.
+    pub user_code: String,
+    pub scopes: Json<Vec<String>>,
+    /// Set when the user denies the device, or once it has its tokens.
+    #[default]
+    pub revoked: bool,
+    pub user_approved_at: Option<Timestamp>,
+    pub last_polled_at: Option<Timestamp>,
     pub expires_at: Timestamp,
 }

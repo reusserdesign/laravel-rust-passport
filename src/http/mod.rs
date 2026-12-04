@@ -2,6 +2,7 @@
 
 pub(crate) mod authorize;
 pub(crate) mod connections;
+pub(crate) mod device;
 pub(crate) mod metadata;
 pub(crate) mod register;
 pub(crate) mod token;
