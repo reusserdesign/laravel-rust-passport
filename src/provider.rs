@@ -24,6 +24,7 @@ use crate::{OAuthUser, PassportConfig};
 /// | `GET /oauth/authorize` | `web` | The consent screen, `oauth/authorize` |
 /// | `POST /oauth/authorize` | `web`, signed in | Approve |
 /// | `POST /oauth/authorize/deny`, `DELETE /oauth/authorize` | `web`, signed in | Deny |
+/// | `POST /oauth/token/refresh` | `web`, signed in | A fresh API cookie for [`CreateFreshApiToken`](crate::CreateFreshApiToken) |
 /// | `GET /oauth/connections`, `DELETE /oauth/connections/{client}` | `web`, signed in | Connected apps |
 /// | `GET /oauth/device`, `GET /oauth/device/authorize` | `web`, signed in | A device's code, `oauth/device`, then its consent screen |
 /// | `POST /oauth/device/authorize`, `POST /oauth/device/authorize/deny`, `DELETE /oauth/device/authorize` | `web`, signed in | Approve or deny a device |
@@ -95,6 +96,7 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
                 .middleware((authorize::Prompt::<U>::new(), Authenticate));
             route.middleware(Authenticate).group(|route| {
                 route.post("/oauth/authorize", authorize::approve::<U>);
+                route.post("/oauth/token/refresh", crate::cookie::refresh::<U>);
                 route.post("/oauth/authorize/deny", authorize::deny::<U>);
                 route.delete("/oauth/authorize", authorize::deny::<U>);
                 route.get("/oauth/connections", connections::index::<U>);

@@ -145,3 +145,40 @@ async fn an_unencrypted_xsrf_header_is_read_as_it_is() {
         .await
         .assert_ok();
 }
+
+#[tokio::test]
+async fn javascript_refreshes_its_api_cookie() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let page = app.get("/login").acting_as(&taylor).await;
+
+    let refreshed = app
+        .post("/oauth/token/refresh")
+        .acting_as(&taylor)
+        .with_cookies_from(&page)
+        .await;
+    refreshed.assert_ok().assert_see("Refreshed.");
+    let cookie = format!(
+        "laravel_token={}",
+        sent(&refreshed, "laravel_token").expect("the refresh sets the API cookie")
+    );
+
+    app.get("/api/me")
+        .header("accept", "application/json")
+        .header("cookie", &cookie)
+        .header("x-xsrf-token", xsrf_header(&page))
+        .await
+        .assert_ok()
+        .assert_json_path("email", "taylor@example.com");
+}
+
+#[tokio::test]
+async fn guests_cant_refresh_an_api_cookie() {
+    let app = app();
+    taylor(&app).await;
+
+    app.post("/oauth/token/refresh")
+        .header("accept", "application/json")
+        .await
+        .assert_status(401);
+}

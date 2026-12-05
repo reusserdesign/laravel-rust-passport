@@ -5,6 +5,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
+use laravel::auth::Authenticated;
 use laravel::crypt::Encrypter;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::time::SignedDuration;
@@ -96,17 +97,32 @@ impl<U: OAuthUser> Middleware for CreateFreshApiToken<U> {
             });
         };
 
-        let lifetime = SignedDuration::try_from(*laravel::config().session.lifetime).unwrap_or(SignedDuration::MAX);
-        let payload = serde_json::to_string(&ApiCookie {
-            sub: user.auth_id().to_string(),
-            csrf,
-            expiry: now().checked_add(lifetime).map_or(i64::MAX, |at| at.as_second()),
-        })?;
-        // Encrypted for this cookie's name, so no other value the application encrypts can pass
-        // for one.
-        let value = encrypt_cookie_value(&name, &payload, &encrypter)?;
-        Ok(response.with_cookie(laravel::cookie::Cookie::new(name, value).max_age(lifetime)))
+        Ok(response.with_cookie(fresh_cookie(user.auth_id(), csrf, &encrypter)?))
     }
+}
+
+/// A new API cookie for `user_id`, bound to the session's CSRF token `csrf`.
+fn fresh_cookie(user_id: i64, csrf: String, encrypter: &Encrypter) -> laravel::Result<laravel::cookie::Cookie> {
+    let name = config().cookie;
+    let lifetime = SignedDuration::try_from(*laravel::config().session.lifetime).unwrap_or(SignedDuration::MAX);
+    let payload = serde_json::to_string(&ApiCookie {
+        sub: user_id.to_string(),
+        csrf,
+        expiry: now().checked_add(lifetime).map_or(i64::MAX, |at| at.as_second()),
+    })?;
+    // Encrypted for this cookie's name, so no other value the application encrypts can pass for
+    // one.
+    let value = encrypt_cookie_value(&name, &payload, encrypter)?;
+    Ok(laravel::cookie::Cookie::new(name, value).max_age(lifetime))
+}
+
+/// `POST /oauth/token/refresh`: a fresh API cookie for the signed-in user, for JavaScript that
+/// keeps a page open longer than the cookie lasts, as Laravel Passport's
+/// `TransientTokenController` gives.
+pub async fn refresh<U: OAuthUser>(user: Authenticated<U>, request: Request) -> laravel::Result<Response> {
+    let csrf = request.session()?.token();
+    let cookie = fresh_cookie(user.auth_id(), csrf, request.encrypter()?)?;
+    Ok(Response::new("Refreshed.").with_cookie(cookie))
 }
 
 fn sets_cookie(response: &Response, name: &str) -> bool {
