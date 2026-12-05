@@ -203,10 +203,29 @@ A package's listeners are discovered only in the application's own crate, so put
 | `passport:purge [--days=7]` | Delete expired and revoked codes and tokens. Scheduled daily. |
 | `passport:prune-clients [--days=7] [--force]` | Delete registered clients without a live token. Scheduled weekly. |
 
-## Testing
+## Testing an application
+
+With the `testing` feature, an application's tests call guarded routes without an OAuth flow, as Laravel Passport's `Passport::actingAs` and `actingAsClient` do:
+
+```toml
+[dev-dependencies]
+passport = { git = "https://github.com/reusserdesign/laravel-rust-passport", tag = "v0.1.0", features = ["testing"] }
+```
+
+```rust
+let token = passport::testing::acting_as(&app, &user, ["orders"]).await;
+app.get("/api/orders").token(&token).await.assert_ok();
+
+let token = passport::testing::acting_as_client(&app, None, ["orders"]).await;
+app.post("/webhooks/orders").token(&token).await.assert_ok();
+```
+
+Each returns a real access token, so scopes, `Scopes::client` and `passport::token` behave as in production. `passport::issue_token` issues such a token directly, skipping the grants' checks, for tests and other trusted code.
+
+## Testing this package
 
 ```shell
-cargo test
+cargo test --all-features
 ```
 
 ## License

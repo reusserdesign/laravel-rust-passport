@@ -65,6 +65,8 @@ pub mod mcp;
 pub mod models;
 mod personal;
 mod provider;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod tokens;
 mod user;
 
@@ -79,4 +81,5 @@ pub use keys::Keys;
 pub use models::Client;
 pub use personal::{ALL_SCOPES, NewToken, PERSONAL_ACCESS, create_token, personal_access_client, revoke_token, tokens};
 pub use provider::Passport;
+pub use tokens::issue_token;
 pub use user::OAuthUser;

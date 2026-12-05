@@ -17,6 +17,8 @@ default = ["database-sqlite"]
 database-sqlite = ["laravel-rust/database-sqlite"]
 database-mysql = ["laravel-rust/database-mysql"]
 database-postgres = ["laravel-rust/database-postgres"]
+# Helpers for an application's tests to act as a user or client. Enable it in dev-dependencies.
+testing = []
 
 [dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database", "inertia"] }
@@ -32,6 +34,7 @@ tracing = "0.1"
 url = "2"
 
 [dev-dependencies]
+passport = { path = ".", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Generating an RSA key is slow without optimizations, and tests sign tokens with one.

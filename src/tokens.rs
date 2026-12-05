@@ -184,6 +184,24 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
     })
 }
 
+/// Issue an access token for `client`, acting for `user_id`, or for the client itself when
+/// `None`, with `scopes`. It skips every grant's checks: it's for tests, such as
+/// [`testing`](crate::testing)'s helpers, and for trusted code that has already decided the token
+/// is due.
+///
+/// # Errors
+///
+/// Fails when the signing key or the database does.
+pub async fn issue_token(
+    client: &Client,
+    user_id: Option<i64>,
+    scopes: impl IntoIterator<Item = impl Into<String>>,
+) -> laravel::Result<String> {
+    let keys = laravel::resolve::<Keys>().await?;
+    let scopes = scopes.into_iter().map(Into::into).collect();
+    Ok(issue(&keys, Grant::new(client, user_id, scopes)).await?.access_token)
+}
+
 /// Revoke an access token and the refresh tokens that could replace it.
 pub(crate) async fn revoke_access_token(id: &str) -> laravel::Result<()> {
     revoke_tokens(AccessToken::query().filter(AccessToken::id.eq(id))).await?;
