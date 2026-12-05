@@ -1,6 +1,6 @@
 # Passport for Laravel for Rust
 
-An OAuth 2 authorization server for [Laravel for Rust](https://github.com/laravel/rust-framework), after [Laravel Passport](https://github.com/laravel/passport): authorization codes with PKCE, rotating refresh tokens with reuse detection, client credentials, the device authorization grant (RFC 8628), dynamic client registration (RFC 7591) for MCP clients such as Claude, a consent screen, revocation (RFC 7009), discovery (RFC 8414), and resource-bound tokens (RFC 8707), and personal access tokens.
+An OAuth 2 authorization server for [Laravel for Rust](https://github.com/laravel/rust-framework), after [Laravel Passport](https://github.com/laravel/passport): authorization codes with PKCE, rotating refresh tokens with reuse detection, client credentials, the device authorization grant (RFC 8628), the password and implicit grants (off by default), dynamic client registration (RFC 7591) for MCP clients such as Claude, a consent screen, revocation (RFC 7009), discovery (RFC 8414), resource-bound tokens (RFC 8707), personal access tokens, and Passport's JSON API.
 
 Access tokens are RS256 JWTs. The signing keys use Laravel Passport's file names, `storage/oauth-private.key` and `storage/oauth-public.key`, so an application moving from PHP can keep its keys.
 
@@ -62,6 +62,9 @@ laravel passport:install
 | `PASSPORT_REGISTRATION` | `true` | Opens `POST /oauth/register` |
 | `PASSPORT_REDIRECT_DOMAINS` | `https://claude.ai,https://claude.com,http://localhost,http://127.0.0.1` | Origins registered redirect URIs must be on. `*` allows any, which lets anyone register a client that sends users anywhere after consent: avoid it. With `*`, errors for registered clients show a page rather than redirecting. |
 | `PASSPORT_CUSTOM_SCHEMES` | none | Schemes native clients may register redirect URIs with, such as `cursor,vscode` |
+| `PASSPORT_PASSWORD_GRANT` | `false` | Turns on the [password grant](#password-and-implicit-grants) |
+| `PASSPORT_IMPLICIT_GRANT` | `false` | Turns on the [implicit grant](#password-and-implicit-grants) |
+| `PASSPORT_JSON_API` | `false` | Registers [Passport's JSON API](#json-api) |
 
 Lists are separated by commas or spaces. In the `testing` environment without keys, a key is made once per process, so tests and CI need no key files.
 
@@ -84,6 +87,7 @@ A scope may include others, as `mcp:use` includes `mcp:read` and `mcp:write`: `S
 | `GET /oauth/authorize` | web | The consent screen, Inertia page `oauth/authorize` |
 | `POST /oauth/authorize` | web, signed in | Approve |
 | `POST /oauth/authorize/deny`, `DELETE /oauth/authorize` | web, signed in | Deny |
+| `POST /oauth/token/refresh` | web, signed in | A fresh API cookie for [the application's own JavaScript](#the-applications-own-javascript) |
 | `GET /oauth/connections`, `DELETE /oauth/connections/{client}` | web, signed in | The user's connected apps |
 | `GET /oauth/device`, `GET /oauth/device/authorize` | web, signed in | Where users type in a device's code, Inertia page `oauth/device`, then its consent screen |
 | `POST /oauth/device/authorize`, `POST /oauth/device/authorize/deny`, `DELETE /oauth/device/authorize` | web, signed in | Approve or deny a device |
@@ -103,13 +107,30 @@ The application renders two Inertia pages:
 
 Approve and deny with native form posts of `_token` and `auth_token`, not Inertia visits, since the answer redirects to the client's site. To approve fewer scopes than the client asked for, such as read-only access, also post them as `scope`.
 
-A client the user already approved for the same scopes goes straight through, unless it asks with `prompt=consent`. Dynamically registered clients always show the consent screen.
+A client the user already approved for the same scopes goes straight through, unless it asks with `prompt=consent`. Dynamically registered clients always show the consent screen. `prompt=login` signs the user out and back in first, and `prompt=none` answers `login_required` or `consent_required` instead of showing a page.
 
 ### Devices
 
 Devices without a browser or keyboard, such as a TV or a CLI, use the device authorization grant (RFC 8628). Create their client with `passport:client --device`, adding `--public` when the device can't keep a secret. The device posts its `client_id` and `scope` to `/oauth/device/code` and shows the user the `user_code` and `verification_uri` it gets back, then polls `/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:device_code` and its `device_code`, every `interval` seconds, until the user answers.
 
 The application renders one more Inertia page, `oauth/device`, which gets `userCode`, `authorizeUrl`, `error` (why a code wasn't accepted, with a `422`) and `status` (`approved` or `denied` once the user answers). Its form sends `user_code` to `authorizeUrl` with a `GET`. A valid code opens the `oauth/authorize` consent screen with `device: true` and `userCode` added, whose approve and deny URLs lead back to `oauth/device`. Code entry is limited to 10 tries a minute for each user. The device's link, `verification_uri_complete`, only fills in the code on `oauth/device`, so the user still submits it. Since anyone can start a device flow and send someone the code, the consent screen should ask, when `device` is set, whether the device showing this code is in front of them.
+
+### Password and implicit grants
+
+Both are off by default, as in Laravel Passport, and OAuth 2.1 drops both: with the password grant the client sees the user's password, and with the implicit grant the token travels in the URL. Prefer the authorization code grant with PKCE.
+
+With `PASSPORT_PASSWORD_GRANT=true`, a client made with `passport:client --password` trades a username and password for tokens, posting `grant_type=password`, `username`, `password` and `scope` to `/oauth/token`. Implement `find_for_passport` to find the user; `validate_for_passport_password_grant` checks the password against the user's hash unless overridden. Wrong passwords are limited to 5 a minute for each username and address.
+
+```rust
+impl passport::OAuthUser for User {
+    // ...
+    async fn find_for_passport(username: &str) -> laravel::Result<Option<Self>> {
+        Self::query().filter(Self::email.eq(username.to_lowercase())).first().await
+    }
+}
+```
+
+With `PASSPORT_IMPLICIT_GRANT=true`, a client made with `passport:client --implicit` asks `/oauth/authorize` with `response_type=token`, and after consent gets an access token, without a refresh token, in its redirect URI's fragment.
 
 ### Connected apps
 
@@ -138,6 +159,34 @@ route.post("/webhooks/orders", orders::sync).middleware(passport::Scopes::client
 
 `passport::token(&request)` returns the request's token, and `token.can(scope)` checks a scope, including those a granted scope implies.
 
+## Managing clients
+
+`passport::clients` makes, changes and revokes clients in code, as Laravel Passport's `ClientRepository` does:
+
+```rust
+let new = passport::clients::create_authorization_code_client("Dashboard", vec![redirect], true, Some(user.id)).await?;
+// Show new.plain_secret once: only its hash is kept.
+
+passport::clients::update(&new.client, "Renamed", vec![redirect]).await?;
+let renewed = passport::clients::regenerate_secret(&new.client).await?;
+passport::clients::delete(&new.client).await?; // Revokes it and its tokens.
+```
+
+There's one for each grant: `create_client_credentials_client`, `create_password_client`, `create_implicit_client`, `create_device_client` and `create_personal_access_client`. `for_user` and `find_for_user` find a user's clients.
+
+### JSON API
+
+With `PASSPORT_JSON_API=true`, Laravel Passport's JSON API routes are registered in the `web` group, for signed-in users managing their own clients and tokens from the application's front end:
+
+| Route | |
+| --- | --- |
+| `GET /oauth/clients`, `POST /oauth/clients` | The user's clients, and a new one, from `name`, `redirect_uris` and `confidential`. The answer's `plain_secret` is shown once. |
+| `PUT /oauth/clients/{client}`, `DELETE /oauth/clients/{client}` | Change or revoke one |
+| `GET /oauth/scopes` | The scopes clients may ask for |
+| `GET /oauth/tokens`, `DELETE /oauth/tokens/{token}` | Tokens the user granted clients, each with its `client`, and revoking one |
+| `GET /oauth/personal-access-tokens`, `POST /oauth/personal-access-tokens` | The user's personal access tokens, and a new one from `name` and `scopes`. The answer's `accessToken` is shown once. |
+| `DELETE /oauth/personal-access-tokens/{token}` | Revoke one |
+
 ## Personal access tokens
 
 Users can make tokens for themselves, such as to call the API from a script, without an OAuth flow. They belong to the personal access client, which `passport:client --personal` creates:
@@ -161,7 +210,7 @@ An application's front end can call its own API without handling tokens. Add `Cr
 })
 ```
 
-It gives a signed-in user's browser an encrypted `laravel_token` cookie on each `GET`, lasting as long as a session. `TokenGuard` and `Scopes` accept the cookie when the request also carries the session's CSRF token in an `X-CSRF-TOKEN` header, or in the `X-XSRF-TOKEN` header that Axios sends from the `XSRF-TOKEN` cookie, so another site can't use it. Such a request acts for the user with every scope, and its token's `transient` is set. `PassportConfig::cookie` renames the cookie, and `ignore_csrf_token` drops the CSRF check.
+It gives a signed-in user's browser an encrypted `laravel_token` cookie on each `GET`, lasting as long as a session. `TokenGuard` and `Scopes` accept the cookie when the request also carries the session's CSRF token in an `X-CSRF-TOKEN` header, or in the `X-XSRF-TOKEN` header that Axios sends from the `XSRF-TOKEN` cookie, so another site can't use it. Such a request acts for the user with every scope, and its token's `transient` is set. `PassportConfig::cookie` renames the cookie, and `ignore_csrf_token` drops the CSRF check. A page kept open longer than a session can post to `/oauth/token/refresh` for a fresh cookie.
 
 ## Guarding MCP servers
 
@@ -201,14 +250,16 @@ A package's listeners are discovered only in the application's own crate, so put
 | `passport:client --name=... [--redirect-uri=...]... [--public] [--client-credentials] [--skip-consent] [--user=ID]` | Create a client. The secret is shown once. |
 | `passport:client --personal [--name=...]` | Create the personal access client. |
 | `passport:client --device --name=... [--public]` | Create a client for devices. |
+| `passport:client --password --name=... [--public]` | Create a client for the password grant. |
+| `passport:client --implicit --name=... --redirect-uri=...` | Create a client for the implicit grant. |
 | `passport:purge [--days=7] [--hours=N] [--revoked] [--expired]` | Delete expired and revoked codes and tokens. `--hours` replaces `--days`, and `--revoked` or `--expired` deletes only that kind. Scheduled daily. |
 | `passport:prune-clients [--days=7] [--force]` | Delete registered clients without a live token. Scheduled weekly. |
 
 ## Differences from Laravel Passport
 
-- No password or implicit grants. OAuth 2.1 drops both, and Laravel Passport turns them off by default. Use the authorization code grant with PKCE, or the device grant for devices without a browser.
-- One user type for each install, rather than a provider for each client.
-- Client secrets are always hashed, and codes and refresh tokens are kept only as hashes.
+- The authorization code grant always requires PKCE (S256) from public clients.
+- One user type for each install, rather than a provider for each client, so clients have a `user_id` rather than a polymorphic owner and no `provider`.
+- Client secrets are always hashed, so there's no `passport:hash`, and codes and refresh tokens are kept only as hashes.
 - Beyond Passport: dynamic client registration, discovery and JWKS, revocation (RFC 7009), resource-bound tokens (RFC 8707), refresh token reuse detection, and MCP scopes.
 
 ## Testing an application
