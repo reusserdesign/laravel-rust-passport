@@ -158,7 +158,14 @@ impl Keys {
             .ok()?;
 
         let claims: Value = decode(payload).filter(Value::is_object)?;
-        let time = |name: &str| claims.get(name).and_then(Value::as_i64);
+        // lcobucci/jwt, which Laravel Passport signs with, writes times with microseconds.
+        #[allow(clippy::cast_possible_truncation)]
+        let time = |name: &str| {
+            let value = claims.get(name)?;
+            value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|seconds| seconds.floor() as i64))
+        };
         if time("exp").is_none_or(|exp| now >= exp + LEEWAY) || time("nbf").is_some_and(|nbf| now + LEEWAY < nbf) {
             return None;
         }
