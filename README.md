@@ -2,7 +2,7 @@
 
 An OAuth 2 authorization server for [Laravel for Rust](https://github.com/laravel/rust-framework), after [Laravel Passport](https://github.com/laravel/passport): authorization codes with PKCE, rotating refresh tokens with reuse detection, client credentials, the device authorization grant (RFC 8628), the password and implicit grants (off by default), dynamic client registration (RFC 7591) for MCP clients such as Claude, a consent screen, revocation (RFC 7009), discovery (RFC 8414), resource-bound tokens (RFC 8707), personal access tokens, and Passport's JSON API.
 
-Access tokens are RS256 JWTs. The signing keys use Laravel Passport's file names, `storage/oauth-private.key` and `storage/oauth-public.key`, so an application moving from PHP can keep its keys.
+It uses Laravel Passport's tables, columns, and token formats, so it can share a database with a PHP application running Passport, or take one over: access tokens are RS256 JWTs signed with Passport's key files, `storage/oauth-private.key` and `storage/oauth-public.key`; authorization codes and refresh tokens are league/oauth2-server's payloads, encrypted with `APP_KEY`; and the `laravel_token` cookie is Passport's JWT. With the same database, `APP_KEY`, and keys, each side accepts the tokens, refresh tokens, and clients the other issued.
 
 ## Install
 
@@ -65,6 +65,7 @@ laravel passport:install
 | `PASSPORT_PASSWORD_GRANT` | `false` | Turns on the [password grant](#password-and-implicit-grants) |
 | `PASSPORT_IMPLICIT_GRANT` | `false` | Turns on the [implicit grant](#password-and-implicit-grants) |
 | `PASSPORT_JSON_API` | `false` | Registers [Passport's JSON API](#json-api) |
+| `PASSPORT_OWNER_TYPE` | `App\Models\User` | The morph type `oauth_clients.owner_type` names for clients users own, as PHP writes it |
 
 Lists are separated by commas or spaces. In the `testing` environment without keys, a key is made once per process, so tests and CI need no key files.
 
@@ -255,11 +256,19 @@ A package's listeners are discovered only in the application's own crate, so put
 | `passport:purge [--days=7] [--hours=N] [--revoked] [--expired]` | Delete expired and revoked codes and tokens. `--hours` replaces `--days`, and `--revoked` or `--expired` deletes only that kind. Scheduled daily. |
 | `passport:prune-clients [--days=7] [--force]` | Delete registered clients without a live token. Scheduled weekly. |
 
+## Sharing a database with a PHP application
+
+Point both at the same database, with the same `APP_KEY` and Passport keys. The migrations create only the tables that don't exist yet, so after PHP's own Passport migrations they add just this package's columns to `oauth_clients` (`skips_consent`, `registered`, `logo_uri`, `client_uri`) and `oauth_access_tokens` (`resource`), all with defaults, which PHP ignores. `tests/php_compat.rs` checks the round trip against a Laravel application running Passport 13.
+
+### Upgrading from 0.2
+
+Version 0.2 kept its own schema. Its migrations keep their names, and a new one changes a 0.2 database in place: a client's `user_id` becomes `owner_type` and `owner_id`, JSON columns become text, and authorization codes lose the columns they now carry encrypted. Access tokens and refresh tokens issued by 0.2 keep working; refreshing one returns a refresh token in Passport's format.
+
 ## Differences from Laravel Passport
 
 - The authorization code grant always requires PKCE (S256) from public clients.
-- One user type for each install, rather than a provider for each client, so clients have a `user_id` rather than a polymorphic owner and no `provider`.
-- Client secrets are always hashed, so there's no `passport:hash`, and codes and refresh tokens are kept only as hashes.
+- One user type for each install, rather than a provider for each client: clients keep Passport's `owner_type`, `owner_id`, and `provider` columns, and the owner is a user of `PASSPORT_OWNER_TYPE`.
+- Client secrets are always hashed, so there's no `passport:hash`.
 - Beyond Passport: dynamic client registration, discovery and JWKS, revocation (RFC 7009), resource-bound tokens (RFC 8707), refresh token reuse detection, and MCP scopes.
 
 ## Testing an application
