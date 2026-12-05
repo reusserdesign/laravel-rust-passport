@@ -179,6 +179,19 @@ It returns a `403` naming the missing scope, which the model sees. Without an HT
 
 MCP clients name the server they want a token for in the `resource` parameter (RFC 8707). The token's audience is then that URL, and it works only on requests to it, so a token for one MCP server can't reach another. A resource must be a URL on this application.
 
+## Events
+
+Passport dispatches `AccessTokenCreated` for each access token it issues, `RefreshTokenCreated` for each refresh token, and `AccessTokenRevoked` for each live access token it revokes, whether through `/oauth/revoke`, a refresh, a disconnection, `passport::revoke_token`, or a reused code or refresh token ending a grant. Listen for them as for any event:
+
+```rust
+#[laravel::event::listener]
+async fn audit(event: laravel::event::Event<passport::AccessTokenCreated>) -> laravel::Result<()> {
+    audit::record("token.created", &event.token_id).await
+}
+```
+
+A package's listeners are discovered only in the application's own crate, so put this one there.
+
 ## Commands
 
 | Command | |

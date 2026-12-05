@@ -110,14 +110,10 @@ pub async fn tokens(user_id: i64) -> laravel::Result<Vec<AccessToken>> {
 /// Fails when the database does.
 pub async fn revoke_token(user_id: i64, id: &str) -> laravel::Result<bool> {
     let clients = personal_client_ids().await?;
-    let revoked = laravel::model::update!(AccessToken::query().filter(
-        AccessToken::id.eq(id)
-            & AccessToken::user_id.eq(user_id)
-            & AccessToken::client_id.is_in(&clients)
-            & AccessToken::revoked.eq(false)
-    ) {
-        revoked: true,
-    })
+    let revoked = crate::events::revoke_tokens(
+        AccessToken::query()
+            .filter(AccessToken::id.eq(id) & AccessToken::user_id.eq(user_id) & AccessToken::client_id.is_in(&clients)),
+    )
     .await?;
     Ok(revoked > 0)
 }

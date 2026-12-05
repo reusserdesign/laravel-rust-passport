@@ -1,13 +1,14 @@
 //! Issuing and revoking tokens.
 
 use laravel::db::Json;
-use laravel::model::{create, update};
+use laravel::model::create;
 use laravel::time::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::config;
+use crate::events::{AccessTokenCreated, RefreshTokenCreated, revoke_tokens};
 use crate::keys::Keys;
 use crate::models::{AccessToken, Client, RefreshToken};
 
@@ -147,12 +148,25 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
         claims["sub"] = json!(user_id.to_string());
     }
 
+    laravel::event::dispatch(AccessTokenCreated {
+        token_id: id.clone(),
+        user_id,
+        client_id: client.id,
+    })
+    .await?;
+
     let refresh_token = if refresh {
         let token = secret();
+        let refresh_token_id = sha256_hex(&token);
         create!(RefreshToken {
-            id: sha256_hex(&token),
+            id: refresh_token_id.clone(),
             access_token_id: id.clone(),
             expires_at: after(settings.refresh_token_lifetime),
+        })
+        .await?;
+        laravel::event::dispatch(RefreshTokenCreated {
+            refresh_token_id,
+            access_token_id: id.clone(),
         })
         .await?;
         Some(token)
@@ -172,16 +186,12 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
 
 /// Revoke an access token and the refresh tokens that could replace it.
 pub(crate) async fn revoke_access_token(id: &str) -> laravel::Result<()> {
-    update!(AccessToken::query().filter(AccessToken::id.eq(id)) { revoked: true }).await?;
-    update!(RefreshToken::query().filter(RefreshToken::access_token_id.eq(id)) { revoked: true }).await?;
+    revoke_tokens(AccessToken::query().filter(AccessToken::id.eq(id))).await?;
     Ok(())
 }
 
 /// Revoke every token `user_id` granted `client`, so the client loses access at once.
 pub(crate) async fn revoke_grant(user_id: i64, client: laravel::str::Uuid) -> laravel::Result<u64> {
-    let tokens = AccessToken::query().filter(AccessToken::user_id.eq(user_id) & AccessToken::client_id.eq(client));
-    let ids: Vec<String> = tokens.clone().pluck(AccessToken::id).await?;
-    update!(RefreshToken::query().filter(RefreshToken::access_token_id.is_in(&ids)) { revoked: true }).await?;
-    let revoked = update!(tokens.filter(AccessToken::revoked.eq(false)) { revoked: true }).await?;
-    Ok(revoked)
+    revoke_tokens(AccessToken::query().filter(AccessToken::user_id.eq(user_id) & AccessToken::client_id.eq(client)))
+        .await
 }
