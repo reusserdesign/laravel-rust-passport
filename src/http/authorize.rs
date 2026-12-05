@@ -18,11 +18,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subtle::ConstantTimeEq as _;
 
-use super::{away, with_query};
+use super::{away, with_fragment, with_query};
 use crate::OAuthUser;
+use crate::clients::IMPLICIT;
 use crate::config::config;
+use crate::keys::Keys;
 use crate::models::{AccessToken, AuthCode, Client};
-use crate::tokens::{after, now, secret, sha256_hex, valid_resource};
+use crate::tokens::{Grant, after, issue, now, secret, sha256_hex, valid_resource};
 
 /// The session key of the pending authorization requests.
 const PENDING: &str = "passport.authorizations";
@@ -52,6 +54,9 @@ pub(crate) struct Pending {
     #[serde(default)]
     pub device_code_id: Option<String>,
     pub created_at: i64,
+    /// Whether this is the implicit grant, whose answers go in the redirect's fragment.
+    #[serde(default)]
+    pub implicit: bool,
     /// Whether errors found before the user answers show a page rather than going to the
     /// redirect URI, which anyone could have registered when any redirect domain is allowed.
     #[serde(skip)]
@@ -69,6 +74,16 @@ impl Pending {
             state: self.state.clone(),
             error,
             description,
+            fragment: self.implicit,
+        }
+    }
+
+    /// `url` with `params` where this grant puts its answers.
+    fn answer(&self, params: &[(&str, Option<&str>)]) -> String {
+        if self.implicit {
+            with_fragment(&self.redirect_uri, params)
+        } else {
+            with_query(&self.redirect_uri, params)
         }
     }
 }
@@ -83,6 +98,8 @@ enum Rejection {
         state: Option<String>,
         error: &'static str,
         description: &'static str,
+        /// Whether the error goes in the fragment, for the implicit grant.
+        fragment: bool,
     },
 }
 
@@ -299,14 +316,11 @@ pub async fn deny<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
     else {
         return expired();
     };
-    let url = with_query(
-        &pending.redirect_uri,
-        &[
-            ("error", Some("access_denied")),
-            ("error_description", Some("The user denied the request.")),
-            ("state", pending.state.as_deref()),
-        ],
-    );
+    let url = pending.answer(&[
+        ("error", Some("access_denied")),
+        ("error_description", Some("The user denied the request.")),
+        ("state", pending.state.as_deref()),
+    ]);
     away(&request, &url)
 }
 
@@ -315,6 +329,9 @@ pub(crate) fn expired() -> laravel::Result<Response> {
 }
 
 async fn approve_pending(request: &Request, pending: &Pending, scopes: Vec<String>) -> laravel::Result<Response> {
+    if pending.implicit {
+        return approve_implicit(request, pending, scopes).await;
+    }
     let code = secret();
     let client_id = pending
         .client_id
@@ -333,10 +350,30 @@ async fn approve_pending(request: &Request, pending: &Pending, scopes: Vec<Strin
     })
     .await?;
 
-    let url = with_query(
-        &pending.redirect_uri,
-        &[("code", Some(&code)), ("state", pending.state.as_deref())],
-    );
+    let url = pending.answer(&[("code", Some(&code)), ("state", pending.state.as_deref())]);
+    away(request, &url)
+}
+
+/// The implicit grant's answer: an access token in the redirect's fragment, without a refresh
+/// token.
+async fn approve_implicit(request: &Request, pending: &Pending, scopes: Vec<String>) -> laravel::Result<Response> {
+    let client = Client::find_active(&pending.client_id)
+        .await?
+        .ok_or_else(|| laravel::abort_with(400, "The client is no longer active."))?;
+    let keys = laravel::resolve::<Keys>().await?;
+    let grant = Grant {
+        resource: pending.resource.clone(),
+        ..Grant::new(&client, Some(pending.user_id), scopes)
+    };
+    let issued = issue(&keys, grant).await?;
+    let expires_in = issued.expires_in.to_string();
+    let url = pending.answer(&[
+        ("access_token", Some(&issued.access_token)),
+        ("token_type", Some(issued.token_type)),
+        ("expires_in", Some(&expires_in)),
+        ("scope", Some(&issued.scope)),
+        ("state", pending.state.as_deref()),
+    ]);
     away(request, &url)
 }
 
@@ -369,11 +406,13 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
     let param = |name: &str| query.get(name).map(String::as_str).filter(|value| !value.is_empty());
 
     let client_id = param("client_id").ok_or(Rejection::Page("The request names no client."))?;
+    let implicit = param("response_type") == Some("token") && config().implicit_grant;
+    let grant = if implicit { IMPLICIT } else { "authorization_code" };
     let client = Client::find_active(client_id)
         .await
         .ok()
         .flatten()
-        .filter(|client| client.has_grant_type("authorization_code"))
+        .filter(|client| client.has_grant_type(grant))
         .ok_or(Rejection::Page(
             "The client is unknown, or may not ask users for access.",
         ))?;
@@ -409,12 +448,13 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
             redirect_uri: redirect_uri.clone(),
             state: state.clone(),
             error_page,
+            implicit,
             ..Pending::default()
         }
         .rejection(error, description)
     };
 
-    if param("response_type") != Some("code") {
+    if !implicit && param("response_type") != Some("code") {
         return Err(error(
             "unsupported_response_type",
             "Only the `code` response type is supported.",
@@ -446,8 +486,10 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
         ),
     };
 
-    let code_challenge = param("code_challenge").map(str::to_owned);
+    // The implicit grant has no code for a challenge to bind.
+    let code_challenge = param("code_challenge").filter(|_| !implicit).map(str::to_owned);
     let code_challenge_method = match (&code_challenge, param("code_challenge_method")) {
+        (None, _) if implicit => None,
         (None, _) if !client.confidential() => {
             return Err(error(
                 "invalid_request",
@@ -481,6 +523,7 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
         resource,
         device_code_id: None,
         created_at: now().as_second(),
+        implicit,
         error_page,
     })
 }
@@ -493,17 +536,20 @@ fn reject(request: &Request, rejection: Rejection) -> laravel::Result<Response> 
             state,
             error,
             description,
-        } => away(
-            request,
-            &with_query(
-                &redirect_uri,
-                &[
-                    ("error", Some(error)),
-                    ("error_description", Some(description)),
-                    ("state", state.as_deref()),
-                ],
-            ),
-        ),
+            fragment,
+        } => {
+            let params = [
+                ("error", Some(error)),
+                ("error_description", Some(description)),
+                ("state", state.as_deref()),
+            ];
+            let url = if fragment {
+                with_fragment(&redirect_uri, &params)
+            } else {
+                with_query(&redirect_uri, &params)
+            };
+            away(request, &url)
+        }
     }
 }
 

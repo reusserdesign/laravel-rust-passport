@@ -20,6 +20,23 @@ pub(crate) fn away(request: &Request, url: &str) -> laravel::Result<Response> {
     Ok(Response::new(Redirect::to(url)))
 }
 
+/// `url` with `params` as its fragment, where the implicit grant puts its answers, so they never
+/// reach a server.
+pub(crate) fn with_fragment(url: &str, params: &[(&str, Option<&str>)]) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_owned();
+    };
+    let fragment: String = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(
+            params
+                .iter()
+                .filter_map(|(name, value)| value.map(|value| (*name, value))),
+        )
+        .finish();
+    parsed.set_fragment(Some(&fragment));
+    parsed.to_string()
+}
+
 /// `url` with `params` added to its query string.
 pub(crate) fn with_query(url: &str, params: &[(&str, Option<&str>)]) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {

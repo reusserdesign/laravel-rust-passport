@@ -36,6 +36,17 @@ pub fn authorization_server_metadata() -> Value {
     {
         grants.push(json!(crate::clients::PASSWORD));
     }
+    if settings.implicit_grant {
+        for (field, value) in [
+            ("response_types_supported", "token"),
+            ("response_modes_supported", "fragment"),
+            ("grant_types_supported", crate::clients::IMPLICIT),
+        ] {
+            if let Some(values) = metadata[field].as_array_mut() {
+                values.push(json!(value));
+            }
+        }
+    }
     if settings.registration.enabled {
         metadata["registration_endpoint"] = json!(url("/oauth/register"));
     }
