@@ -75,3 +75,56 @@ async fn a_verifier_for_a_code_without_a_challenge_is_refused() {
             "The authorization request had no PKCE code challenge.",
         );
 }
+
+/// Make a public client that skips consent, redirecting to `redirect_uri`, returning its ID.
+async fn public_first_party_client(app: &Application, name: &str, redirect_uri: &str) -> String {
+    app.command_args([
+        "passport:client",
+        "--name",
+        name,
+        "--public",
+        "--skip-consent",
+        "--redirect-uri",
+        redirect_uri,
+    ])
+    .await
+    .assert_successful();
+    let client = app
+        .scope(async || {
+            passport::Client::query()
+                .filter(passport::Client::name.eq(name))
+                .first()
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    client.id.to_string()
+}
+
+#[tokio::test]
+async fn public_clients_redirecting_to_the_machine_always_show_consent() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let authorize = |client_id: &str, redirect_uri: &str| {
+        format!(
+            "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&scope=mcp:read&code_challenge={CHALLENGE}&code_challenge_method=S256",
+            encode(redirect_uri)
+        )
+    };
+
+    let loopback = public_first_party_client(&app, "CLI", "http://127.0.0.1/callback").await;
+    app.get(authorize(&loopback, "http://127.0.0.1:53682/callback"))
+        .header("x-inertia", "true")
+        .acting_as(&taylor)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("oauth/authorize");
+
+    let web = public_first_party_client(&app, "Web", "https://app.example.com/callback").await;
+    app.get(authorize(&web, "https://app.example.com/callback"))
+        .acting_as(&taylor)
+        .await
+        .assert_redirect();
+}

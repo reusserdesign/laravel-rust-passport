@@ -120,7 +120,8 @@ pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
         ..pending
     };
     if !prompt.contains(&"consent")
-        && (client.skips_authorization() || (!client.registered && granted_before(&pending, &client).await?))
+        && (client.skips_authorization()
+            || (!client.registered && client.identifiable() && granted_before(&pending, &client).await?))
     {
         return approve_pending(&request, &pending, pending.scopes.clone()).await;
     }

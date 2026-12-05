@@ -55,8 +55,23 @@ impl Client {
 
     /// Whether users go straight through without a consent screen.
     #[must_use]
-    pub const fn skips_authorization(&self) -> bool {
-        self.skips_consent && !self.registered
+    pub fn skips_authorization(&self) -> bool {
+        self.skips_consent && !self.registered && self.identifiable()
+    }
+
+    /// Whether only the client itself can receive its codes: it keeps a secret, or each of its
+    /// redirect URIs is `https` on a real host. A public client redirecting to a loopback address
+    /// or a custom scheme could be any app on the user's machine, so it always shows consent
+    /// ([RFC 8252 §8.6](https://datatracker.ietf.org/doc/html/rfc8252#section-8.6)).
+    #[must_use]
+    pub fn identifiable(&self) -> bool {
+        self.confidential()
+            || self.redirect_uris.iter().all(|uri| {
+                url::Url::parse(uri).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && !matches!(url.host_str(), None | Some("" | "localhost" | "127.0.0.1" | "[::1]"))
+                })
+            })
     }
 }
 
