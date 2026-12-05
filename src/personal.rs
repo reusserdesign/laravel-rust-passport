@@ -119,10 +119,15 @@ pub async fn revoke_token(user_id: i64, id: &str) -> laravel::Result<bool> {
 }
 
 async fn personal_access_clients() -> laravel::Result<Vec<Client>> {
-    Client::query()
-        .filter(Client::grant_types.json_contains(PERSONAL_ACCESS))
+    // `grant_types` is JSON in a text column, as in Laravel Passport: narrow by its text, then
+    // check each client's list.
+    Ok(Client::query()
+        .filter(Client::grant_types.expr().like(format!("%\"{PERSONAL_ACCESS}\"%")))
         .get()
-        .await
+        .await?
+        .into_iter()
+        .filter(|client| client.has_grant_type(PERSONAL_ACCESS))
+        .collect())
 }
 
 async fn personal_client_ids() -> laravel::Result<Vec<laravel::str::Uuid>> {

@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use laravel::auth::{Auth, Authenticated};
-use laravel::db::Json;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::inertia::{self, props};
 use laravel::model::create;
@@ -23,8 +22,9 @@ use crate::OAuthUser;
 use crate::clients::IMPLICIT;
 use crate::config::config;
 use crate::keys::Keys;
-use crate::models::{AccessToken, AuthCode, Client};
-use crate::tokens::{Grant, after, issue, now, secret, sha256_hex, valid_resource};
+use crate::models::{AccessToken, AuthCode, Client, JsonText};
+use crate::payloads::{AuthCodePayload, seal};
+use crate::tokens::{Grant, after, identifier, issue, now, valid_resource};
 
 /// The session key of the pending authorization requests.
 const PENDING: &str = "passport.authorizations";
@@ -332,23 +332,32 @@ async fn approve_pending(request: &Request, pending: &Pending, scopes: Vec<Strin
     if pending.implicit {
         return approve_implicit(request, pending, scopes).await;
     }
-    let code = secret();
     let client_id = pending
         .client_id
         .parse::<laravel::str::Uuid>()
         .map_err(|_| laravel::abort_with(400, "The client is no longer active."))?;
+    let id = identifier();
+    let expires_at = after(config().auth_code_lifetime);
     create!(AuthCode {
-        id: sha256_hex(&code),
+        id: id.clone(),
         user_id: pending.user_id,
         client_id: client_id,
-        scopes: Json(scopes),
+        scopes: JsonText(scopes.clone()),
+        revoked: false,
+        expires_at: expires_at,
+    })
+    .await?;
+    let code = seal(&AuthCodePayload {
+        client_id: client_id.to_string(),
         redirect_uri: pending.explicit_redirect.then(|| pending.redirect_uri.clone()),
+        auth_code_id: id,
+        scopes,
+        user_id: Some(pending.user_id.to_string()),
+        expire_time: expires_at.as_second(),
         code_challenge: pending.code_challenge.clone(),
         code_challenge_method: pending.code_challenge_method.clone(),
         resource: pending.resource.clone(),
-        expires_at: after(config().auth_code_lifetime),
-    })
-    .await?;
+    })?;
 
     let url = pending.answer(&[("code", Some(&code)), ("state", pending.state.as_deref())]);
     away(request, &url)

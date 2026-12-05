@@ -7,13 +7,12 @@
 //! `PASSPORT_CUSTOM_SCHEMES`. Registered clients are public, so PKCE binds each code to the client
 //! that started the flow, and they always show the consent screen.
 
-use laravel::db::Json as JsonColumn;
 use laravel::http::{Json, Request, Response, StatusCode};
 use laravel::model::create;
 use serde_json::{Value, json};
 
 use crate::config::{RegistrationConfig, config};
-use crate::models::Client;
+use crate::models::{Client, JsonText};
 
 const MAX_REDIRECT_URIS: usize = 10;
 const MAX_REDIRECT_URI_LENGTH: usize = 1024;
@@ -79,11 +78,11 @@ pub async fn store(request: Request) -> laravel::Result<Response> {
 
     let grant_types = vec!["authorization_code".to_owned(), "refresh_token".to_owned()];
     let client = create!(Client {
-        user_id: None::<i64>,
         name: name,
         secret: None::<laravel::hash::PasswordHash>,
-        redirect_uris: JsonColumn(redirect_uris),
-        grant_types: JsonColumn(grant_types),
+        redirect_uris: JsonText(redirect_uris),
+        grant_types: JsonText(grant_types),
+        revoked: false,
         registered: true,
         logo_uri: registration.logo_uri,
         client_uri: registration.client_uri,

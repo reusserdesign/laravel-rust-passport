@@ -1,16 +1,15 @@
 //! Issuing and revoking tokens.
 
-use laravel::db::Json;
 use laravel::model::create;
 use laravel::time::{SignedDuration, Timestamp};
 use serde::Serialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::config::config;
 use crate::events::{AccessTokenCreated, RefreshTokenCreated, revoke_tokens};
 use crate::keys::Keys;
-use crate::models::{AccessToken, Client, RefreshToken};
+use crate::models::{AccessToken, Client, JsonText, RefreshToken};
+use crate::payloads::{RefreshTokenPayload, seal};
 
 /// The token endpoint's successful answer.
 #[derive(Debug, Serialize)]
@@ -31,9 +30,12 @@ pub(crate) fn secret() -> String {
     laravel::str::random(64)
 }
 
-pub(crate) fn sha256_hex(value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+/// A record's identifier, as league/oauth2-server makes them: 40 random bytes as 80 hex
+/// characters.
+pub(crate) fn identifier() -> String {
+    let mut bytes = [0u8; 40];
+    getrandom::fill(&mut bytes).expect("the operating system couldn't provide random bytes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn now() -> Timestamp {
@@ -119,7 +121,7 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
         name,
         lifetime,
     } = grant;
-    let id = laravel::str::random(80);
+    let id = identifier();
     let issued_at = now();
     let expires_at = after(lifetime.unwrap_or(settings.access_token_lifetime));
 
@@ -128,8 +130,9 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
         user_id: user_id,
         client_id: client.id,
         name: name,
-        scopes: Json(scopes.clone()),
+        scopes: JsonText(scopes.clone()),
         resource: resource.clone(),
+        revoked: false,
         expires_at: expires_at,
     })
     .await?;
@@ -156,14 +159,23 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
     .await?;
 
     let refresh_token = if refresh {
-        let token = secret();
-        let refresh_token_id = sha256_hex(&token);
+        let refresh_token_id = identifier();
+        let refresh_expires_at = after(settings.refresh_token_lifetime);
         create!(RefreshToken {
             id: refresh_token_id.clone(),
             access_token_id: id.clone(),
-            expires_at: after(settings.refresh_token_lifetime),
+            revoked: false,
+            expires_at: refresh_expires_at,
         })
         .await?;
+        let token = seal(&RefreshTokenPayload {
+            client_id: client.id.to_string(),
+            refresh_token_id: refresh_token_id.clone(),
+            access_token_id: id.clone(),
+            scopes: scopes.clone(),
+            user_id: user_id.map(|id| id.to_string()),
+            expire_time: refresh_expires_at.as_second(),
+        })?;
         laravel::event::dispatch(RefreshTokenCreated {
             refresh_token_id,
             access_token_id: id.clone(),

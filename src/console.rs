@@ -155,11 +155,13 @@ impl MakeClient {
             clients::create_authorization_code_client(name, self.redirect_uris, !self.public, self.user).await?
         };
         let mut client = new.client;
-        if self.skip_consent || (self.user.is_some() && client.user_id.is_none()) {
-            let user_id = self.user;
+        if self.skip_consent || (self.user.is_some() && client.owner_id.is_none()) {
+            let owner_type = self.user.map(|_| crate::config::config().owner_type);
+            let owner_id = self.user;
             update!(client {
                 skips_consent: self.skip_consent,
-                user_id: user_id,
+                owner_type: owner_type,
+                owner_id: owner_id,
             })
             .await?;
         }

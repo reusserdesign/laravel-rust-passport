@@ -500,3 +500,28 @@ async fn prompt_login_signs_the_user_in_again() {
         .assert_inertia()
         .component("oauth/authorize");
 }
+
+#[tokio::test]
+async fn codes_and_refresh_tokens_are_laravel_passports_encrypted_payloads() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let client_id = register(&app).await;
+    let (screen, auth_token) = consent(&app, &taylor, &authorize_url(&client_id, "mcp:use")).await;
+    let approved = approve(&app, &taylor, &screen, json!({ "auth_token": auth_token })).await;
+    let code = redirect_param(&approved, "code").unwrap();
+    // defuse/php-encryption's version 2 header, as league/oauth2-server encrypts them.
+    assert!(code.starts_with("def50200"));
+
+    let tokens = exchange(&app, &client_id, &code).await.json();
+    assert!(tokens["refresh_token"].as_str().unwrap().starts_with("def50200"));
+
+    // A code or refresh token that doesn't decrypt is refused.
+    refresh(
+        &app,
+        &client_id,
+        &format!("{}00", tokens["refresh_token"].as_str().unwrap()),
+    )
+    .await
+    .assert_status(400)
+    .assert_json_path("error", "invalid_grant");
+}

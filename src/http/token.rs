@@ -13,7 +13,8 @@ use subtle::ConstantTimeEq as _;
 use crate::config::config;
 use crate::keys::Keys;
 use crate::models::{AccessToken, AuthCode, Client, RefreshToken};
-use crate::tokens::{Grant, issue, now, revoke_access_token, revoke_grant, sha256_hex, valid_resource};
+use crate::payloads::{AuthCodePayload, RefreshTokenPayload, open};
+use crate::tokens::{Grant, issue, now, revoke_access_token, revoke_grant, valid_resource};
 
 /// An OAuth error response ([RFC 6749 §5.2](https://datatracker.ietf.org/doc/html/rfc6749#section-5.2)).
 #[derive(Debug)]
@@ -138,16 +139,22 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
     let Some(code) = input.code.as_deref().filter(|code| !code.is_empty()) else {
         return Ok(Err(OAuthError::new("invalid_request", "The request has no code.")));
     };
-    let Some(record) = AuthCode::find(sha256_hex(code)).await? else {
+    let Some(payload) = open::<AuthCodePayload>(code)? else {
         return Ok(Err(OAuthError::invalid_grant("The authorization code is invalid.")));
     };
-    if record.client_id != client.id {
+    if payload.client_id != client.id.to_string() {
         return Ok(Err(OAuthError::invalid_grant("The authorization code is invalid.")));
     }
-    if record.expires_at <= now() {
+    if payload.expire_time <= now().as_second() {
         return Ok(Err(OAuthError::invalid_grant("The authorization code has expired.")));
     }
-    if let Some(registered) = &record.redirect_uri
+    let Some(record) = AuthCode::find(payload.auth_code_id.clone())
+        .await?
+        .filter(|record| record.client_id == client.id)
+    else {
+        return Ok(Err(OAuthError::invalid_grant("The authorization code is invalid.")));
+    };
+    if let Some(registered) = &payload.redirect_uri
         && input.redirect_uri.as_ref() != Some(registered)
     {
         return Ok(Err(OAuthError::invalid_grant(
@@ -156,7 +163,7 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
     }
     // A verifier for a code without a challenge means the code isn't the one the client asked
     // for, as in a code injection (RFC 9700 §2.1.1).
-    if record.code_challenge.is_none()
+    if payload.code_challenge.is_none()
         && input
             .code_verifier
             .as_deref()
@@ -166,7 +173,7 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
             "The authorization request had no PKCE code challenge.",
         )));
     }
-    if let Some(challenge) = &record.code_challenge {
+    if let Some(challenge) = &payload.code_challenge {
         let Some(verifier) = input.code_verifier.as_deref() else {
             return Ok(Err(OAuthError::new(
                 "invalid_request",
@@ -195,7 +202,7 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
         )));
     }
 
-    let resource = match bound_resource(record.resource.as_deref(), input) {
+    let resource = match bound_resource(payload.resource.as_deref(), input) {
         Ok(resource) => resource,
         Err(error) => return Ok(Err(error)),
     };
@@ -217,18 +224,30 @@ async fn refresh_token(client: &Client, input: &TokenRequest, keys: &Keys) -> Gr
             "The request has no refresh token.",
         )));
     };
-    let Some(record) = RefreshToken::find(sha256_hex(token)).await? else {
+    let record = match open::<RefreshTokenPayload>(token)? {
+        Some(payload) => {
+            if payload.client_id != client.id.to_string() {
+                return Ok(Err(OAuthError::invalid_grant("The refresh token is invalid.")));
+            }
+            if payload.expire_time <= now().as_second() {
+                return Ok(Err(OAuthError::invalid_grant("The refresh token has expired.")));
+            }
+            RefreshToken::find(payload.refresh_token_id).await?
+        }
+        None => legacy_refresh_token(token).await?,
+    };
+    let Some(record) = record else {
         return Ok(Err(OAuthError::invalid_grant("The refresh token is invalid.")));
     };
-    let Some(access) = AccessToken::find(record.access_token_id.clone()).await? else {
-        return Ok(Err(OAuthError::invalid_grant("The refresh token is invalid.")));
-    };
-    if access.client_id != client.id {
-        return Ok(Err(OAuthError::invalid_grant("The refresh token is invalid.")));
-    }
     if record.expires_at <= now() {
         return Ok(Err(OAuthError::invalid_grant("The refresh token has expired.")));
     }
+    let Some(access) = AccessToken::find(record.access_token_id.clone())
+        .await?
+        .filter(|access| access.client_id == client.id)
+    else {
+        return Ok(Err(OAuthError::invalid_grant("The refresh token is invalid.")));
+    };
 
     let scopes = match input.scope.as_deref().map(str::split_whitespace) {
         None => access.scopes.0.clone(),
@@ -293,6 +312,17 @@ async fn client_credentials(client: &Client, input: &TokenRequest, keys: &Keys) 
         ..Grant::new(client, None, scopes)
     };
     Ok(Ok(issue(keys, grant).await?))
+}
+
+/// A refresh token as version 0.2 of this package issued it: a random secret, kept as its
+/// SHA-256 hash. Refreshing one issues a token in Laravel Passport's format.
+async fn legacy_refresh_token(token: &str) -> laravel::Result<Option<RefreshToken>> {
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Ok(None);
+    }
+    let digest = Sha256::digest(token.as_bytes());
+    let id: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    RefreshToken::find(id).await
 }
 
 /// The scopes a token request asks for, each a registered one, or the default scopes when it
@@ -446,8 +476,10 @@ pub async fn revoke(keys: Inject<Keys>, request: Request) -> laravel::Result<Res
         {
             revoke_access_token(&access.id).await?;
         }
-    } else if let Some(record) = RefreshToken::find(sha256_hex(token)).await?
-        && let Some(access) = AccessToken::find(record.access_token_id.clone()).await?
+    } else if let Some(record) = match open::<RefreshTokenPayload>(token)? {
+        Some(payload) => RefreshToken::find(payload.refresh_token_id).await?,
+        None => legacy_refresh_token(token).await?,
+    } && let Some(access) = AccessToken::find(record.access_token_id.clone()).await?
         && access.client_id == client.id
     {
         revoke_access_token(&access.id).await?;

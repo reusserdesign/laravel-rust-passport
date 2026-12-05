@@ -24,7 +24,10 @@ testing = []
 
 [dependencies]
 laravel-rust = { version = "0.1.4", default-features = false, features = ["database", "inertia"] }
+aes = "0.9"
 base64 = "0.23"
+ctr = "0.10"
+getrandom = "0.4"
 hmac = "0.13"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde = { version = "1", features = ["derive"] }
@@ -44,4 +47,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 opt-level = 3
 
 [profile.dev.package.crypto-bigint]
+opt-level = 3
+
+# Codes and refresh tokens take 100,000 rounds of PBKDF2 each, as in PHP.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
 opt-level = 3

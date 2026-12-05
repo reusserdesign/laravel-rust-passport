@@ -55,6 +55,10 @@ pub struct PassportConfig {
     /// Days after which revoked and expired tokens and codes are deleted daily, or `None` to
     /// keep them.
     pub purge_after_days: Option<i64>,
+    /// The morph type of the user model, which `oauth_clients.owner_type` names for the clients
+    /// users own: `App\\Models\\User` unless set, as a Laravel application's user model is, so a
+    /// PHP application sharing the database sees the same owners. Read from `PASSPORT_OWNER_TYPE`.
+    pub owner_type: String,
     /// The name of the API cookie [`CreateFreshApiToken`](crate::CreateFreshApiToken) sets.
     pub cookie: String,
     /// Accept the API cookie without the CSRF token. Only set it when the cookie can't come from
@@ -172,6 +176,9 @@ impl PassportConfig {
             },
             purge_after_days: Some(7),
             prune_registered_clients_after_days: Some(7),
+            owner_type: env
+                .get::<String>("PASSPORT_OWNER_TYPE")
+                .unwrap_or_else(|| "App\\Models\\User".to_owned()),
             cookie: "laravel_token".to_owned(),
             ignore_csrf_token: false,
             password_grant: env.get("PASSPORT_PASSWORD_GRANT").unwrap_or(false),

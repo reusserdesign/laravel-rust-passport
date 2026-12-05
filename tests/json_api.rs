@@ -34,7 +34,8 @@ async fn users_manage_their_own_clients() {
     created
         .assert_created()
         .assert_json_path("name", "Dashboard")
-        .assert_json_path("user_id", taylor.id)
+        .assert_json_path("owner_type", "App\\Models\\User")
+        .assert_json_path("owner_id", taylor.id)
         .assert_json_missing_path("secret");
     assert_eq!(created.json()["plain_secret"].as_str().unwrap().len(), 64);
     let id = created.json()["id"].as_str().unwrap().to_owned();

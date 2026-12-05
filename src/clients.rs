@@ -12,13 +12,12 @@
 //! // new.plain_secret is None: a public client keeps no secret.
 //! ```
 
-use laravel::db::Json;
 use laravel::model::{create, update};
 use laravel::str::Uuid;
 use serde::Serialize;
 
 use crate::events::revoke_tokens;
-use crate::models::{AccessToken, Client};
+use crate::models::{AccessToken, Client, JsonText};
 
 /// The grant type of clients that sign users in with their username and password.
 pub const PASSWORD: &str = "password";
@@ -125,11 +124,13 @@ async fn make(
         None => None,
     };
     let client = create!(Client {
-        user_id: user_id,
+        owner_type: user_id.map(|_| crate::config::config().owner_type),
+        owner_id: user_id,
         name: name,
         secret: secret,
-        redirect_uris: Json(redirect_uris),
-        grant_types: Json(grants.iter().map(|grant| (*grant).to_owned()).collect::<Vec<_>>()),
+        redirect_uris: JsonText(redirect_uris),
+        grant_types: JsonText(grants.iter().map(|grant| (*grant).to_owned()).collect::<Vec<_>>()),
+        revoked: false,
     })
     .await?;
     Ok(NewClient { client, plain_secret })
@@ -142,7 +143,11 @@ async fn make(
 /// Fails when the database does.
 pub async fn for_user(user_id: i64) -> laravel::Result<Vec<Client>> {
     Client::query()
-        .filter(Client::user_id.eq(user_id) & Client::revoked.eq(false))
+        .filter(
+            Client::owner_type.eq(crate::config::config().owner_type)
+                & Client::owner_id.eq(user_id)
+                & Client::revoked.eq(false),
+        )
         .latest(Client::created_at)
         .get()
         .await
@@ -154,9 +159,7 @@ pub async fn for_user(user_id: i64) -> laravel::Result<Vec<Client>> {
 ///
 /// Fails when the database does.
 pub async fn find_for_user(id: &str, user_id: i64) -> laravel::Result<Option<Client>> {
-    Ok(Client::find_active(id)
-        .await?
-        .filter(|client| client.user_id == Some(user_id)))
+    Ok(Client::find_active(id).await?.filter(|client| client.owned_by(user_id)))
 }
 
 /// Change a client's name and redirect URIs.
@@ -168,7 +171,7 @@ pub async fn update(client: &Client, name: impl Into<String>, redirect_uris: Vec
     let mut client = client.clone();
     update!(client {
         name: name.into(),
-        redirect_uris: Json(redirect_uris),
+        redirect_uris: JsonText(redirect_uris),
     })
     .await?;
     Ok(client)

@@ -11,9 +11,9 @@
 //! ```
 
 use laravel::Application;
-use laravel::db::Json;
 use laravel::model::create;
 
+use crate::models::JsonText;
 use crate::{Client, OAuthUser, issue_token};
 
 /// The name of the client the helpers' tokens belong to.
@@ -72,8 +72,9 @@ async fn test_client() -> laravel::Result<Client> {
     create!(Client {
         name: CLIENT_NAME,
         secret: None::<laravel::hash::PasswordHash>,
-        redirect_uris: Json(Vec::<String>::new()),
-        grant_types: Json(Vec::<String>::new()),
+        redirect_uris: JsonText(Vec::<String>::new()),
+        grant_types: JsonText(Vec::<String>::new()),
+        revoked: false,
     })
     .await
 }

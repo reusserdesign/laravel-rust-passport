@@ -3,7 +3,6 @@
 //! its user approves it on another device.
 
 use laravel::auth::Authenticated;
-use laravel::db::Json as JsonColumn;
 use laravel::http::{Json, Request, Response};
 use laravel::inertia::{self, props};
 use laravel::model::{create, update};
@@ -14,8 +13,9 @@ use super::token::{Granted, OAuthError, TokenRequest, authenticate, no_store, re
 use crate::OAuthUser;
 use crate::config::config;
 use crate::keys::Keys;
+use crate::models::JsonText;
 use crate::models::{Client, DeviceCode};
-use crate::tokens::{Grant, after, issue, now, secret, sha256_hex};
+use crate::tokens::{Grant, after, identifier, issue, now};
 
 /// The device authorization grant's grant type.
 pub const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -71,12 +71,14 @@ pub async fn store(request: Request) -> laravel::Result<Response> {
     }
 
     let settings = config();
-    let device_code = secret();
+    // Kept as is, as Laravel Passport keeps it. It's 320 random bits and lives ten minutes.
+    let device_code = identifier();
     create!(DeviceCode {
-        id: sha256_hex(&device_code),
+        id: device_code.clone(),
         client_id: client.id,
         user_code: user_code.clone(),
-        scopes: JsonColumn(scopes),
+        scopes: JsonText(scopes),
+        revoked: false,
         expires_at: after(settings.device_code_lifetime),
     })
     .await?;
@@ -105,7 +107,7 @@ pub(crate) async fn exchange(client: &Client, input: &TokenRequest, keys: &Keys)
             "The request has no device code.",
         )));
     };
-    let Some(code) = DeviceCode::find(sha256_hex(device_code))
+    let Some(code) = DeviceCode::find(device_code.to_owned())
         .await?
         .filter(|code| code.client_id == client.id)
     else {
@@ -228,7 +230,7 @@ pub async fn approve<U: OAuthUser>(user: Authenticated<U>, request: Request) -> 
     ) {
         user_id: Some(pending.user_id),
         user_approved_at: Some(current),
-        scopes: JsonColumn(scopes),
+        scopes: JsonText(scopes),
     })
     .await?;
     if approved == 0 {
