@@ -52,3 +52,22 @@ async fn tests_act_as_a_client_for_itself() {
         .assert_status(400)
         .assert_json_path("error", "unauthorized_client");
 }
+
+#[tokio::test]
+async fn issued_tokens_take_only_registered_scopes() {
+    let app = app();
+    app.command("migrate").await.assert_successful();
+    app.command("passport:client --personal").await.assert_successful();
+    let client = app
+        .scope(async || passport::personal_access_client().await)
+        .await
+        .unwrap()
+        .unwrap();
+
+    for scope in ["nonsense", passport::ALL_SCOPES] {
+        let issued = app
+            .scope(async || passport::issue_token(&client, None, [scope]).await)
+            .await;
+        assert!(issued.is_err(), "{scope} isn't a registered scope");
+    }
+}

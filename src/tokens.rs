@@ -185,20 +185,25 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
 }
 
 /// Issue an access token for `client`, acting for `user_id`, or for the client itself when
-/// `None`, with `scopes`. It skips every grant's checks: it's for tests, such as
-/// [`testing`](crate::testing)'s helpers, and for trusted code that has already decided the token
-/// is due.
+/// `None`, with `scopes`, each a registered one. It skips every grant's checks: it's for tests,
+/// such as [`testing`](crate::testing)'s helpers, and for trusted code that has already decided
+/// the token is due. It never grants [`ALL_SCOPES`](crate::ALL_SCOPES), which only
+/// [`create_token`](crate::create_token) may.
 ///
 /// # Errors
 ///
-/// Fails when the signing key or the database does.
+/// Fails for a scope that isn't registered, and when the signing key or the database does.
 pub async fn issue_token(
     client: &Client,
     user_id: Option<i64>,
     scopes: impl IntoIterator<Item = impl Into<String>>,
 ) -> laravel::Result<String> {
     let keys = laravel::resolve::<Keys>().await?;
-    let scopes = scopes.into_iter().map(Into::into).collect();
+    let scopes: Vec<String> = scopes.into_iter().map(Into::into).collect();
+    let settings = config();
+    if let Some(unknown) = scopes.iter().find(|scope| settings.scope(scope).is_none()) {
+        return Err(laravel::Error::msg(format!("The scope \"{unknown}\" doesn't exist.")));
+    }
     Ok(issue(&keys, Grant::new(client, user_id, scopes)).await?.access_token)
 }
 
