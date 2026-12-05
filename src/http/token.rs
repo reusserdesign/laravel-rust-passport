@@ -361,14 +361,33 @@ pub(crate) async fn authenticate(
     let Some(client) = Client::find_active(&id).await? else {
         return Ok(Err(OAuthError::invalid_client(used_basic)));
     };
-    if let Some(hash) = &client.secret {
-        let presented = secret.unwrap_or_default();
-        if presented.is_empty() || !laravel::hash::check(&presented, hash).await {
-            return Ok(Err(OAuthError::invalid_client(used_basic)));
-        }
+    let Some(hash) = &client.secret else {
+        return Ok(Ok(client));
+    };
+
+    // Each check is a bcrypt hash, so failed ones are limited for each client and address,
+    // rather than for the address alone, which hosted clients share.
+    let key = format!("passport.client-auth:{}:{}", client.id, request.ip());
+    let quota = laravel::rate_limit::check(&key, FAILED_CLIENT_AUTH_LIMIT).await?;
+    if quota.is_err() {
+        return Ok(Err(OAuthError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            error: "invalid_client",
+            description: "Too many failed attempts. Try again in a minute.",
+            basic_challenge: used_basic,
+        }));
+    }
+    let presented = secret.unwrap_or_default();
+    if presented.is_empty() || !laravel::hash::check(&presented, hash).await {
+        // Reaching the limit is the next request's answer, not this one's.
+        laravel::rate_limit::hit(&key, FAILED_CLIENT_AUTH_LIMIT).await?;
+        return Ok(Err(OAuthError::invalid_client(used_basic)));
     }
     Ok(Ok(client))
 }
+
+/// How many wrong secrets a client may get from one address.
+const FAILED_CLIENT_AUTH_LIMIT: laravel::rate_limit::Limit = laravel::rate_limit::Limit::per_minute(10);
 
 /// HTTP Basic credentials are form-encoded first ([RFC 6749 §2.3.1](https://datatracker.ietf.org/doc/html/rfc6749#section-2.3.1)).
 fn form_decode(value: &str) -> String {

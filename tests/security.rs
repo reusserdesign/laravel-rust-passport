@@ -164,3 +164,25 @@ async fn any_redirect_domain_doesnt_make_an_open_redirect() {
     .await
     .assert_status(400);
 }
+
+#[tokio::test]
+async fn wrong_client_secrets_are_limited() {
+    let app = app();
+    app.command("migrate").await.assert_successful();
+    let (client_id, secret) = client_credentials(&app, "Reports").await;
+    let wrong = json!({ "grant_type": "client_credentials", "client_id": client_id, "client_secret": "wrong" });
+
+    for _ in 0..10 {
+        app.post("/oauth/token").form(wrong.clone()).await.assert_status(401);
+    }
+    app.post("/oauth/token")
+        .form(wrong)
+        .await
+        .assert_status(429)
+        .assert_json_path("error", "invalid_client");
+    // The right secret waits out the minute too, so guessing doesn't get a free check.
+    app.post("/oauth/token")
+        .form(json!({ "grant_type": "client_credentials", "client_id": client_id, "client_secret": secret }))
+        .await
+        .assert_status(429);
+}
