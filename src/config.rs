@@ -63,6 +63,10 @@ pub struct PassportConfig {
     /// Days after which dynamically registered clients that hold no live token are deleted
     /// weekly, or `None` to keep them.
     pub prune_registered_clients_after_days: Option<i64>,
+    /// Whether Laravel Passport's JSON API routes are registered, for a page where users manage
+    /// their clients and tokens: `/oauth/clients`, `/oauth/scopes`, `/oauth/tokens`, and
+    /// `/oauth/personal-access-tokens`. Off unless `PASSPORT_JSON_API` is set.
+    pub json_api: bool,
 }
 
 /// Dynamic client registration ([RFC 7591](https://datatracker.ietf.org/doc/html/rfc7591)).
@@ -159,6 +163,7 @@ impl PassportConfig {
             prune_registered_clients_after_days: Some(7),
             cookie: "laravel_token".to_owned(),
             ignore_csrf_token: false,
+            json_api: env.get("PASSPORT_JSON_API").unwrap_or(false),
         }
     }
 

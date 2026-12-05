@@ -10,7 +10,7 @@ use laravel::http::middleware::Throttle;
 
 use crate::console::{Install, MakeClient, MakeKeys, PruneClients, Purge};
 use crate::guard::{TokenGuard, UserCheck};
-use crate::http::{authorize, connections, device, metadata, register, token};
+use crate::http::{authorize, connections, device, json_api, metadata, register, token};
 use crate::keys::Keys;
 use crate::{OAuthUser, PassportConfig};
 
@@ -29,6 +29,7 @@ use crate::{OAuthUser, PassportConfig};
 /// | `GET /oauth/device`, `GET /oauth/device/authorize` | `web`, signed in | A device's code, `oauth/device`, then its consent screen |
 /// | `POST /oauth/device/authorize`, `POST /oauth/device/authorize/deny`, `DELETE /oauth/device/authorize` | `web`, signed in | Approve or deny a device |
 /// | `POST /oauth/token`, `POST /oauth/revoke` | none | Tokens |
+/// | Laravel Passport's JSON API, with [`PassportConfig::json_api`](crate::PassportConfig::json_api) | `web`, signed in | Clients, scopes, and tokens |
 /// | `POST /oauth/device/code` | none | A device starts the device flow |
 /// | `POST /oauth/register` | none | Dynamic client registration |
 /// | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/jwks.json` | none | Discovery |
@@ -88,6 +89,26 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
             app.schedule()
                 .command(format!("passport:prune-clients --days={days} --force"))
                 .weekly();
+        }
+
+        if settings.json_api {
+            app.routing().web(|route| {
+                route.middleware(Authenticate).group(|route| {
+                    route.get("/oauth/clients", json_api::clients_index::<U>);
+                    route.post("/oauth/clients", json_api::clients_store::<U>);
+                    route.put("/oauth/clients/{client}", json_api::clients_update::<U>);
+                    route.delete("/oauth/clients/{client}", json_api::clients_destroy::<U>);
+                    route.get("/oauth/scopes", json_api::scopes);
+                    route.get("/oauth/tokens", json_api::tokens_index::<U>);
+                    route.delete("/oauth/tokens/{token}", json_api::tokens_destroy::<U>);
+                    route.get("/oauth/personal-access-tokens", json_api::personal_tokens_index::<U>);
+                    route.post("/oauth/personal-access-tokens", json_api::personal_tokens_store::<U>);
+                    route.delete(
+                        "/oauth/personal-access-tokens/{token}",
+                        json_api::personal_tokens_destroy::<U>,
+                    );
+                });
+            });
         }
 
         app.routing().web(|route| {
