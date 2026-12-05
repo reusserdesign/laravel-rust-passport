@@ -58,7 +58,7 @@ laravel passport:install
 | `PASSPORT_REFRESH_TOKEN_DAYS` | `60` | |
 | `PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS` | `365` | |
 | `PASSPORT_REGISTRATION` | `true` | Opens `POST /oauth/register` |
-| `PASSPORT_REDIRECT_DOMAINS` | `https://claude.ai,https://claude.com,http://localhost,http://127.0.0.1` | Origins registered redirect URIs must be on. `*` allows any. |
+| `PASSPORT_REDIRECT_DOMAINS` | `https://claude.ai,https://claude.com,http://localhost,http://127.0.0.1` | Origins registered redirect URIs must be on. `*` allows any, which lets anyone register a client that sends users anywhere after consent: avoid it. With `*`, errors for registered clients show a page rather than redirecting. |
 | `PASSPORT_CUSTOM_SCHEMES` | none | Schemes native clients may register redirect URIs with, such as `cursor,vscode` |
 
 Lists are separated by commas or spaces. In the `testing` environment without keys, a key is made once per process, so tests and CI need no key files.

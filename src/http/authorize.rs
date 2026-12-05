@@ -51,6 +51,25 @@ pub(crate) struct Pending {
     #[serde(default)]
     pub device_code_id: Option<String>,
     pub created_at: i64,
+    /// Whether errors found before the user answers show a page rather than going to the
+    /// redirect URI, which anyone could have registered when any redirect domain is allowed.
+    #[serde(skip)]
+    pub error_page: bool,
+}
+
+impl Pending {
+    /// An error found before the user answers, for the client unless it gets a page.
+    fn rejection(&self, error: &'static str, description: &'static str) -> Rejection {
+        if self.error_page {
+            return Rejection::Page(description);
+        }
+        Rejection::Client {
+            redirect_uri: self.redirect_uri.clone(),
+            state: self.state.clone(),
+            error,
+            description,
+        }
+    }
 }
 
 /// Why an authorization request can't go on.
@@ -84,12 +103,7 @@ impl Middleware for PromptNone {
         match validate(&query).await {
             Ok(pending) => reject(
                 &request,
-                Rejection::Client {
-                    redirect_uri: pending.redirect_uri,
-                    state: pending.state,
-                    error: "login_required",
-                    description: "The user isn't signed in.",
-                },
+                pending.rejection("login_required", "The user isn't signed in."),
             ),
             Err(rejection) => reject(&request, rejection),
         }
@@ -128,12 +142,7 @@ pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
     if prompt.contains(&"none") {
         return reject(
             &request,
-            Rejection::Client {
-                redirect_uri: pending.redirect_uri,
-                state: pending.state,
-                error: "consent_required",
-                description: "The user hasn't approved this client.",
-            },
+            pending.rejection("consent_required", "The user hasn't approved this client."),
         );
     }
 
@@ -350,11 +359,20 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
         },
     };
     let state = param("state").map(str::to_owned);
-    let error = |error, description| Rejection::Client {
-        redirect_uri: redirect_uri.clone(),
-        state: state.clone(),
-        error,
-        description,
+    let error_page = client.registered
+        && config()
+            .registration
+            .redirect_domains
+            .iter()
+            .any(|domain| domain == "*");
+    let error = |error, description| {
+        Pending {
+            redirect_uri: redirect_uri.clone(),
+            state: state.clone(),
+            error_page,
+            ..Pending::default()
+        }
+        .rejection(error, description)
     };
 
     if param("response_type") != Some("code") {
@@ -424,6 +442,7 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
         resource,
         device_code_id: None,
         created_at: now().as_second(),
+        error_page,
     })
 }
 

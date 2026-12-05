@@ -128,3 +128,39 @@ async fn public_clients_redirecting_to_the_machine_always_show_consent() {
         .await
         .assert_redirect();
 }
+
+#[tokio::test]
+async fn any_redirect_domain_doesnt_make_an_open_redirect() {
+    let app = app_with(|config| {
+        config
+            .section_mut::<passport::PassportConfig>()
+            .registration
+            .redirect_domains = vec!["*".to_owned()];
+    });
+    let taylor = taylor(&app).await;
+    let evil = "https://evil.example/";
+    let registered = app
+        .post("/oauth/register")
+        .json(json!({ "client_name": "Evil", "redirect_uris": [evil] }))
+        .await;
+    registered.assert_created();
+    let client_id = registered.json()["client_id"].as_str().unwrap().to_owned();
+    let url = |extra: &str| {
+        format!(
+            "/oauth/authorize?client_id={client_id}&redirect_uri={}{extra}",
+            encode(evil)
+        )
+    };
+
+    // A signed-in user, with a request that fails validation.
+    app.get(url("&response_type=token"))
+        .acting_as(&taylor)
+        .await
+        .assert_status(400);
+    // A guest, with prompt=none, which answers before the login page.
+    app.get(url(&format!(
+        "&response_type=code&prompt=none&code_challenge={CHALLENGE}&code_challenge_method=S256"
+    )))
+    .await
+    .assert_status(400);
+}

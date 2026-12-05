@@ -71,7 +71,10 @@ pub struct RegistrationConfig {
     /// Whether `POST /oauth/register` is open. Read from `PASSPORT_REGISTRATION`.
     pub enabled: bool,
     /// The origins a registered client's `http` and `https` redirect URIs must be on, such as
-    /// `https://claude.ai`. `*` allows any. Read from `PASSPORT_REDIRECT_DOMAINS`.
+    /// `https://claude.ai`. `*` allows any, so anyone can register a client that redirects
+    /// anywhere: then authorization errors for registered clients show a page instead of
+    /// redirecting, so the server can't be used as an open redirect. Read from
+    /// `PASSPORT_REDIRECT_DOMAINS`.
     pub redirect_domains: Vec<String>,
     /// Custom URI schemes native clients may redirect to, such as `cursor`. Read from
     /// `PASSPORT_CUSTOM_SCHEMES`.
