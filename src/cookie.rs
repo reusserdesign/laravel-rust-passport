@@ -4,13 +4,17 @@
 use std::fmt;
 use std::marker::PhantomData;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use laravel::auth::Authenticated;
 use laravel::crypt::Encrypter;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::time::SignedDuration;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha1::Sha1;
+use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
 
 use crate::OAuthUser;
@@ -18,14 +22,17 @@ use crate::config::config;
 use crate::guard::Token;
 use crate::tokens::now;
 
-/// What the API cookie holds, encrypted with the application's key.
+/// What the API cookie holds: a JWT signed with HS256 and the application's key, as Laravel
+/// Passport's `ApiTokenCookieFactory` makes it, so a PHP application on the same `APP_KEY` reads
+/// ours and this package reads its. `EncryptCookies` encrypts it on its way out.
 #[derive(Debug, Serialize, Deserialize)]
 struct ApiCookie {
-    sub: String,
+    /// The user's ID, a number as PHP writes it, or a string.
+    sub: Value,
     /// The session's CSRF token, which each API request must repeat in a header, so another site
     /// can't use the cookie.
     csrf: String,
-    expiry: i64,
+    exp: i64,
 }
 
 /// Web middleware that gives the signed-in user's browser an API cookie, `laravel_token` unless
@@ -105,14 +112,14 @@ impl<U: OAuthUser> Middleware for CreateFreshApiToken<U> {
 fn fresh_cookie(user_id: i64, csrf: String, encrypter: &Encrypter) -> laravel::Result<laravel::cookie::Cookie> {
     let name = config().cookie;
     let lifetime = SignedDuration::try_from(*laravel::config().session.lifetime).unwrap_or(SignedDuration::MAX);
-    let payload = serde_json::to_string(&ApiCookie {
-        sub: user_id.to_string(),
-        csrf,
-        expiry: now().checked_add(lifetime).map_or(i64::MAX, |at| at.as_second()),
-    })?;
-    // Encrypted for this cookie's name, so no other value the application encrypts can pass for
-    // one.
-    let value = encrypt_cookie_value(&name, &payload, encrypter)?;
+    let value = sign(
+        &ApiCookie {
+            sub: Value::from(user_id),
+            csrf,
+            exp: now().checked_add(lifetime).map_or(i64::MAX, |at| at.as_second()),
+        },
+        encrypter.key(),
+    )?;
     Ok(laravel::cookie::Cookie::new(name, value).max_age(lifetime))
 }
 
@@ -142,32 +149,27 @@ pub(crate) fn cookie_token(request: &Request) -> laravel::Result<Option<Token>> 
         return Ok(None);
     };
     let encrypter = request.encrypter()?;
-    // The value is encrypted for the cookie, and once more by `EncryptCookies` on routes outside
-    // the `web` group, which don't decrypt cookies.
-    let mut value = raw;
-    let mut payload = None;
-    for _ in 0..2 {
-        let Some(decrypted) = decrypt_cookie_value(&settings.cookie, &value, encrypter) else {
-            break;
-        };
-        if let Ok(decoded) = serde_json::from_str::<ApiCookie>(&decrypted)
-            && !decoded.sub.is_empty()
-        {
-            payload = Some(decoded);
-            break;
-        }
-        value = decrypted;
-    }
+    // Routes in the `web` group decrypt cookies; outside it, the value still has
+    // `EncryptCookies`' layer around the JWT.
+    let payload = verify(&raw, encrypter).or_else(|| {
+        let jwt = decrypt_cookie_value(&settings.cookie, &raw, encrypter)?;
+        verify(&jwt, encrypter)
+    });
     let Some(payload) = payload else {
         return Ok(None);
     };
-    if payload.expiry <= now().as_second() {
+    if payload.exp <= now().as_second() {
         return Ok(None);
     }
     if !settings.ignore_csrf_token && !csrf_matches(request, &payload.csrf, encrypter) {
         return Ok(None);
     }
-    let Ok(user_id) = payload.sub.parse::<i64>() else {
+    let user_id = match &payload.sub {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.parse::<i64>().ok(),
+        _ => None,
+    };
+    let Some(user_id) = user_id else {
         return Ok(None);
     };
     Ok(Some(Token {
@@ -176,7 +178,7 @@ pub(crate) fn cookie_token(request: &Request) -> laravel::Result<Option<Token>> 
         user_id: Some(user_id),
         scopes: vec![crate::ALL_SCOPES.to_owned()],
         resource: None,
-        expires_at: laravel::time::Timestamp::from_second(payload.expiry).unwrap_or(laravel::time::Timestamp::MAX),
+        expires_at: laravel::time::Timestamp::from_second(payload.exp).unwrap_or(laravel::time::Timestamp::MAX),
         transient: true,
     }))
 }
@@ -192,14 +194,39 @@ fn csrf_matches(request: &Request, token: &str, encrypter: &Encrypter) -> bool {
     !token.is_empty() && sent.is_some_and(|sent| bool::from(sent.as_bytes().ct_eq(token.as_bytes())))
 }
 
-/// `value` encrypted for the cookie `name`, in Laravel's format, which binds each value to its
-/// cookie with an HMAC-SHA1 prefix, as `EncryptCookies` does.
-fn encrypt_cookie_value(name: &str, value: &str, encrypter: &Encrypter) -> laravel::Result<String> {
-    let prefix =
-        cookie_prefix(name, encrypter.key()).ok_or_else(|| laravel::Error::msg("The key can't sign cookies."))?;
-    encrypter
-        .encrypt_string(&format!("{prefix}{value}"))
-        .map_err(|error| laravel::Error::msg(error.to_string()))
+/// `claims` as an HS256 JWT signed with `key`, as firebase/php-jwt encodes them.
+fn sign(claims: &ApiCookie, key: &[u8]) -> laravel::Result<String> {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
+    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
+    let input = format!("{header}.{body}");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| laravel::Error::msg("The key can't sign cookies."))?;
+    mac.update(input.as_bytes());
+    Ok(format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
+}
+
+/// The claims of an HS256 JWT that one of the application's keys signed.
+fn verify(token: &str, encrypter: &Encrypter) -> Option<ApiCookie> {
+    let (input, signature) = token.rsplit_once('.')?;
+    let (header, body) = input.split_once('.')?;
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).ok()?).ok()?;
+    if header.get("alg").and_then(Value::as_str) != Some("HS256") {
+        return None;
+    }
+    let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+    let signed = encrypter.keys().any(|key| {
+        Hmac::<Sha256>::new_from_slice(key).is_ok_and(|mut mac| {
+            mac.update(input.as_bytes());
+            bool::from(mac.finalize().into_bytes().as_slice().ct_eq(&signature))
+        })
+    });
+    if !signed {
+        return None;
+    }
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()
 }
 
 /// A value encrypted for the cookie `name`, as [`encrypt_cookie_value`] and `EncryptCookies` do.
