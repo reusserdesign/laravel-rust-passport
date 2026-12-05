@@ -92,8 +92,6 @@ A scope may include others, as `mcp:use` includes `mcp:read` and `mcp:write`: `S
 
 Browser clients, such as the MCP Inspector, call the routes outside the `web` group from another origin. Allow `oauth/*`, `.well-known/*` and the MCP routes in the application's CORS settings, with the headers `authorization`, `content-type` and `mcp-*`, and expose `www-authenticate`.
 
-The password and implicit grants are left out: OAuth 2.1 drops both, and Laravel Passport turns them off by default.
-
 ### The consent screen
 
 The application renders two Inertia pages:
@@ -149,7 +147,7 @@ let token = passport::create_token(user.id, "Deploy script", ["orders"]).await?;
 
 A token takes registered scopes, or `passport::ALL_SCOPES` (`*`), which grants every scope and which only personal access tokens may hold. It lasts `PASSPORT_PERSONAL_ACCESS_TOKEN_DAYS` and has no refresh token. `passport::tokens(user_id)` lists a user's live tokens for a settings page, and `passport::revoke_token(user_id, id)` revokes one. They aren't among the user's `passport::connections`.
 
-### The application's own JavaScript
+## The application's own JavaScript
 
 An application's front end can call its own API without handling tokens. Add `CreateFreshApiToken` to the `web` group:
 
@@ -203,6 +201,13 @@ A package's listeners are discovered only in the application's own crate, so put
 | `passport:client --device --name=... [--public]` | Create a client for devices. |
 | `passport:purge [--days=7] [--hours=N] [--revoked] [--expired]` | Delete expired and revoked codes and tokens. `--hours` replaces `--days`, and `--revoked` or `--expired` deletes only that kind. Scheduled daily. |
 | `passport:prune-clients [--days=7] [--force]` | Delete registered clients without a live token. Scheduled weekly. |
+
+## Differences from Laravel Passport
+
+- No password or implicit grants. OAuth 2.1 drops both, and Laravel Passport turns them off by default. Use the authorization code grant with PKCE, or the device grant for devices without a browser.
+- One user type for each install, rather than a provider for each client.
+- Client secrets are always hashed, and codes and refresh tokens are kept only as hashes.
+- Beyond Passport: dynamic client registration, discovery and JWKS, revocation (RFC 7009), resource-bound tokens (RFC 8707), refresh token reuse detection, and MCP scopes.
 
 ## Testing an application
 
