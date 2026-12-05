@@ -81,16 +81,31 @@ pub fn app() -> Application {
     app_with(|_| {})
 }
 
+/// The database the tests run on: SQLite in memory, or the PostgreSQL or MySQL database
+/// `PASSPORT_TEST_DATABASE_URL` names, which each test borrows a numbered copy of.
+fn database_url() -> Option<String> {
+    std::env::var("PASSPORT_TEST_DATABASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+}
+
 pub fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) -> Application {
-    Application::configure()
+    let url = database_url();
+    let builder = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(move |config, _| {
-            let mut connection = ConnectionConfig::new("sqlite::memory:");
+            let mut connection = ConnectionConfig::new(url.as_deref().unwrap_or("sqlite::memory:"));
             connection.max_connections = 1;
             config.database.default = "app".into();
             config.database.add_connection("app", connection);
             configure(config);
-        })
+        });
+    let builder = if database_url().is_some() {
+        builder.refresh_database()
+    } else {
+        builder
+    };
+    builder
         .with_providers(|providers| {
             providers.add(Passport::<User>::new());
         })

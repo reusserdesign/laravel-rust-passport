@@ -234,6 +234,12 @@ Each returns a real access token, so scopes, `Scopes::client` and `passport::tok
 cargo test --all-features
 ```
 
+The tests use SQLite in memory. To run them on PostgreSQL or MySQL, name a database in `PASSPORT_TEST_DATABASE_URL`, and each test borrows a copy beside it, such as `passport_1`, which it creates and wipes:
+
+```shell
+PASSPORT_TEST_DATABASE_URL=postgres://postgres@127.0.0.1/passport cargo test --all-features
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
