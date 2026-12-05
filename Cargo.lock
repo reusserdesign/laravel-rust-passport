@@ -2103,6 +2103,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-passport"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
+ "hmac",
+ "laravel-rust",
+ "laravel-rust-passport",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "laravel-rust-queue"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2568,25 +2587,6 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "passport"
-version = "0.2.0"
-dependencies = [
- "base64 0.23.1",
- "hmac",
- "laravel-rust",
- "passport",
- "rsa",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "subtle",
- "tokio",
- "tracing",
- "url",
 ]
 
 [[package]]

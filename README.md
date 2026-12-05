@@ -8,8 +8,10 @@ Access tokens are RS256 JWTs. The signing keys use Laravel Passport's file names
 
 ```toml
 [dependencies]
-passport = { git = "https://github.com/reusserdesign/laravel-rust-passport", tag = "v0.2.0" }
+laravel-rust-passport = "0.2"
 ```
+
+The crate is `laravel-rust-passport`, and its library is `passport`, so code uses `passport::...`.
 
 SQLite is on by default. For MySQL or PostgreSQL, turn off the default features and turn on `database-mysql` or `database-postgres`.
 
@@ -215,7 +217,7 @@ With the `testing` feature, an application's tests call guarded routes without a
 
 ```toml
 [dev-dependencies]
-passport = { git = "https://github.com/reusserdesign/laravel-rust-passport", tag = "v0.2.0", features = ["testing"] }
+laravel-rust-passport = { version = "0.2", features = ["testing"] }
 ```
 
 ```rust

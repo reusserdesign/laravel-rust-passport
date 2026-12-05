@@ -1,11 +1,13 @@
 [package]
-name = "passport"
+name = "laravel-rust-passport"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-publish = false
 description = "An OAuth 2 authorization server for Laravel for Rust: authorization codes with PKCE, refresh tokens, client credentials, dynamic client registration, and consent."
 license = "MIT"
+readme = "README.md"
+keywords = ["laravel", "oauth2", "passport", "mcp", "authorization"]
+categories = ["authentication", "web-programming"]
 repository = "https://github.com/reusserdesign/laravel-rust-passport"
 
 [lib]
@@ -34,7 +36,7 @@ tracing = "0.1"
 url = "2"
 
 [dev-dependencies]
-passport = { path = ".", features = ["testing"] }
+laravel-rust-passport = { path = ".", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 # Generating an RSA key is slow without optimizations, and tests sign tokens with one.
