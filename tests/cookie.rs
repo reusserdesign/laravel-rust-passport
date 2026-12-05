@@ -96,3 +96,52 @@ async fn guests_and_other_requests_get_no_cookie() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn signing_out_takes_the_cookie_away() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let page = app.get("/login").acting_as(&taylor).await;
+    let cookie = format!("laravel_token={}", sent(&page, "laravel_token").unwrap());
+
+    let signed_out = app.get("/login").header("cookie", &cookie).await;
+    signed_out.assert_cookie_expired("laravel_token");
+}
+
+#[tokio::test]
+async fn other_encrypted_values_dont_pass_for_the_cookie() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let page = app.get("/login").acting_as(&taylor).await;
+    let csrf = page.cookie("XSRF-TOKEN").unwrap();
+
+    // A value the application encrypted for some other purpose, holding the right fields.
+    let forged = app
+        .scope(async || {
+            laravel::crypt::encrypt(json!({ "sub": taylor.id.to_string(), "csrf": csrf, "expiry": i64::MAX }))
+        })
+        .await
+        .unwrap();
+    app.get("/api/me")
+        .header("accept", "application/json")
+        .header("cookie", format!("laravel_token={forged}"))
+        .header("x-csrf-token", &csrf)
+        .await
+        .assert_status(401);
+}
+
+#[tokio::test]
+async fn an_unencrypted_xsrf_header_is_read_as_it_is() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let page = app.get("/login").acting_as(&taylor).await;
+    let cookie = format!("laravel_token={}", sent(&page, "laravel_token").unwrap());
+    let csrf = page.cookie("XSRF-TOKEN").unwrap();
+
+    app.get("/api/me")
+        .header("accept", "application/json")
+        .header("cookie", &cookie)
+        .header("x-xsrf-token", &csrf)
+        .await
+        .assert_ok();
+}

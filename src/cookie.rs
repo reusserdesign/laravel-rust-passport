@@ -73,24 +73,38 @@ impl<U> fmt::Debug for CreateFreshApiToken<U> {
 
 impl<U: OAuthUser> Middleware for CreateFreshApiToken<U> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let reading = request.method() == laravel::http::Method::GET;
-        let user = if reading { request.user::<U>().await? } else { None };
-        let csrf = request.session().map(|session| session.token()).ok();
-        let response = next.run(request).await;
-        let (Some(user), Some(csrf)) = (user, csrf) else {
-            return Ok(response);
-        };
         let name = config().cookie;
+        let Some(csrf) = request.session().map(|session| session.token()).ok() else {
+            return Ok(next.run(request).await);
+        };
+        if request.method() != laravel::http::Method::GET {
+            return Ok(next.run(request).await);
+        }
+        let user = request.user::<U>().await?;
+        let had_cookie = request.cookie(&name).is_some();
+        let encrypter = request.encrypter()?.clone();
+        let response = next.run(request).await;
         if sets_cookie(&response, &name) {
             return Ok(response);
         }
+        // Signed out, such as after logging out: the cookie goes too.
+        let Some(user) = user else {
+            return Ok(if had_cookie {
+                response.without_cookie(name)
+            } else {
+                response
+            });
+        };
 
         let lifetime = SignedDuration::try_from(*laravel::config().session.lifetime).unwrap_or(SignedDuration::MAX);
-        let value = laravel::crypt::encrypt(ApiCookie {
+        let payload = serde_json::to_string(&ApiCookie {
             sub: user.auth_id().to_string(),
             csrf,
             expiry: now().checked_add(lifetime).map_or(i64::MAX, |at| at.as_second()),
         })?;
+        // Encrypted for this cookie's name, so no other value the application encrypts can pass
+        // for one.
+        let value = encrypt_cookie_value(&name, &payload, &encrypter)?;
         Ok(response.with_cookie(laravel::cookie::Cookie::new(name, value).max_age(lifetime)))
     }
 }
@@ -112,12 +126,22 @@ pub(crate) fn cookie_token(request: &Request) -> laravel::Result<Option<Token>> 
         return Ok(None);
     };
     let encrypter = request.encrypter()?;
-    // Routes outside the `web` group don't decrypt cookies, so the value may still have
-    // `EncryptCookies`' layer around it.
-    let payload = laravel::crypt::decrypt::<ApiCookie>(&raw).ok().or_else(|| {
-        let inner = decrypt_cookie_value(&settings.cookie, &raw, encrypter)?;
-        laravel::crypt::decrypt::<ApiCookie>(&inner).ok()
-    });
+    // The value is encrypted for the cookie, and once more by `EncryptCookies` on routes outside
+    // the `web` group, which don't decrypt cookies.
+    let mut value = raw;
+    let mut payload = None;
+    for _ in 0..2 {
+        let Some(decrypted) = decrypt_cookie_value(&settings.cookie, &value, encrypter) else {
+            break;
+        };
+        if let Ok(decoded) = serde_json::from_str::<ApiCookie>(&decrypted)
+            && !decoded.sub.is_empty()
+        {
+            payload = Some(decoded);
+            break;
+        }
+        value = decrypted;
+    }
     let Some(payload) = payload else {
         return Ok(None);
     };
@@ -144,27 +168,42 @@ pub(crate) fn cookie_token(request: &Request) -> laravel::Result<Option<Token>> 
 /// Whether the request carries the CSRF token, as the CSRF middleware reads it from headers.
 fn csrf_matches(request: &Request, token: &str, encrypter: &Encrypter) -> bool {
     let sent = request.header("x-csrf-token").map(str::to_owned).or_else(|| {
+        // Applications that don't encrypt `XSRF-TOKEN` send it as it is.
         request
             .header("x-xsrf-token")
-            .and_then(|xsrf| decrypt_cookie_value("XSRF-TOKEN", xsrf, encrypter))
+            .map(|xsrf| decrypt_cookie_value("XSRF-TOKEN", xsrf, encrypter).unwrap_or_else(|| xsrf.to_owned()))
     });
     !token.is_empty() && sent.is_some_and(|sent| bool::from(sent.as_bytes().ct_eq(token.as_bytes())))
 }
 
-/// A value `EncryptCookies` encrypted for the cookie `name`: Laravel's format, which binds each
-/// value to its cookie with an HMAC-SHA1 prefix.
+/// `value` encrypted for the cookie `name`, in Laravel's format, which binds each value to its
+/// cookie with an HMAC-SHA1 prefix, as `EncryptCookies` does.
+fn encrypt_cookie_value(name: &str, value: &str, encrypter: &Encrypter) -> laravel::Result<String> {
+    let prefix =
+        cookie_prefix(name, encrypter.key()).ok_or_else(|| laravel::Error::msg("The key can't sign cookies."))?;
+    encrypter
+        .encrypt_string(&format!("{prefix}{value}"))
+        .map_err(|error| laravel::Error::msg(error.to_string()))
+}
+
+/// A value encrypted for the cookie `name`, as [`encrypt_cookie_value`] and `EncryptCookies` do.
 fn decrypt_cookie_value(name: &str, value: &str, encrypter: &Encrypter) -> Option<String> {
     let decrypted = encrypter.decrypt_string(value).ok()?;
     encrypter.keys().find_map(|key| {
-        let mut mac = Hmac::<Sha1>::new_from_slice(key).ok()?;
-        mac.update(name.as_bytes());
-        mac.update(b"v2");
-        let prefix: String = mac
-            .finalize()
-            .into_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        decrypted.strip_prefix(&format!("{prefix}|")).map(str::to_owned)
+        let prefix = cookie_prefix(name, key)?;
+        decrypted.strip_prefix(&prefix).map(str::to_owned)
     })
+}
+
+fn cookie_prefix(name: &str, key: &[u8]) -> Option<String> {
+    let mut mac = Hmac::<Sha1>::new_from_slice(key).ok()?;
+    mac.update(name.as_bytes());
+    mac.update(b"v2");
+    let digest: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("{digest}|"))
 }
