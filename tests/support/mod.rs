@@ -41,6 +41,13 @@ impl OAuthUser for User {
     fn may_connect(&self, _client: &passport::Client) -> bool {
         self.email != "blocked@example.com"
     }
+
+    async fn find_for_passport(username: &str) -> laravel::Result<Option<Self>> {
+        Self::query()
+            .filter(Self::email.eq(username.to_lowercase()))
+            .first()
+            .await
+    }
 }
 
 struct HandleInertiaRequests;

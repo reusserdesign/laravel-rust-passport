@@ -76,6 +76,7 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
         });
         app.singleton(async |_| Ok(TokenGuard::<U>::new()));
         app.singleton(async |_| Ok(UserCheck::new::<U>()));
+        app.singleton(async |_| Ok(crate::http::password::PasswordCheck::new::<U>()));
 
         app.commands().add::<Install>();
         app.commands().add::<MakeKeys>();

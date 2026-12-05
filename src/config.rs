@@ -63,6 +63,11 @@ pub struct PassportConfig {
     /// Days after which dynamically registered clients that hold no live token are deleted
     /// weekly, or `None` to keep them.
     pub prune_registered_clients_after_days: Option<i64>,
+    /// Whether the password grant works, for clients made with
+    /// [`create_password_client`](crate::clients::create_password_client) and users who implement
+    /// [`OAuthUser::find_for_passport`](crate::OAuthUser::find_for_passport). Off unless
+    /// `PASSPORT_PASSWORD_GRANT` is set: OAuth 2.1 drops it, since the client sees the password.
+    pub password_grant: bool,
     /// Whether Laravel Passport's JSON API routes are registered, for a page where users manage
     /// their clients and tokens: `/oauth/clients`, `/oauth/scopes`, `/oauth/tokens`, and
     /// `/oauth/personal-access-tokens`. Off unless `PASSPORT_JSON_API` is set.
@@ -163,6 +168,7 @@ impl PassportConfig {
             prune_registered_clients_after_days: Some(7),
             cookie: "laravel_token".to_owned(),
             ignore_csrf_token: false,
+            password_grant: env.get("PASSPORT_PASSWORD_GRANT").unwrap_or(false),
             json_api: env.get("PASSPORT_JSON_API").unwrap_or(false),
         }
     }

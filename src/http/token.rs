@@ -47,6 +47,16 @@ impl OAuthError {
         Self::new("invalid_grant", description)
     }
 
+    /// Too many failed attempts, as a `429`.
+    pub(crate) const fn too_many(error: &'static str) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            error,
+            description: "Too many failed attempts. Try again in a minute.",
+            basic_challenge: false,
+        }
+    }
+
     pub(crate) fn into_response(self) -> Response {
         let response = no_store(
             Response::new(Json(
@@ -78,6 +88,8 @@ pub struct TokenRequest {
     pub(crate) code_verifier: Option<String>,
     pub(crate) refresh_token: Option<String>,
     pub(crate) device_code: Option<String>,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<laravel::hash::Password>,
     pub(crate) scope: Option<String>,
     pub(crate) resource: Option<String>,
 }
@@ -105,6 +117,9 @@ async fn exchange(
         Some("refresh_token") => refresh_token(&client, input, keys).await?,
         Some("client_credentials") => client_credentials(&client, input, keys).await?,
         Some(super::device::DEVICE_CODE) => super::device::exchange(&client, input, keys).await?,
+        Some(crate::clients::PASSWORD) if config().password_grant => {
+            super::password::exchange(request, &client, input, keys).await?
+        }
         Some(_) => Err(OAuthError::new(
             "unsupported_grant_type",
             "The grant type isn't supported.",
@@ -303,7 +318,7 @@ pub(crate) fn requested_scopes(scope: Option<&str>) -> Result<Vec<String>, OAuth
 
 /// The resource the new token is for: the one the grant is bound to, which a token request may
 /// repeat but not change, or else the one the request names.
-fn bound_resource(granted: Option<&str>, input: &TokenRequest) -> Result<Option<String>, OAuthError> {
+pub(crate) fn bound_resource(granted: Option<&str>, input: &TokenRequest) -> Result<Option<String>, OAuthError> {
     let requested = match input.resource.as_deref().filter(|resource| !resource.is_empty()) {
         None => None,
         Some(resource) => Some(valid_resource(resource).ok_or(OAuthError::new(

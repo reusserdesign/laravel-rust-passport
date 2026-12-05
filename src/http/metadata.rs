@@ -31,6 +31,11 @@ pub fn authorization_server_metadata() -> Value {
         "revocation_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
         "scopes_supported": settings.scopes.iter().map(|scope| scope.id.as_str()).collect::<Vec<_>>(),
     });
+    if settings.password_grant
+        && let Some(grants) = metadata["grant_types_supported"].as_array_mut()
+    {
+        grants.push(json!(crate::clients::PASSWORD));
+    }
     if settings.registration.enabled {
         metadata["registration_endpoint"] = json!(url("/oauth/register"));
     }

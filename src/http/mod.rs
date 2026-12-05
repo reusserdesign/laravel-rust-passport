@@ -5,6 +5,7 @@ pub(crate) mod connections;
 pub(crate) mod device;
 pub(crate) mod json_api;
 pub(crate) mod metadata;
+pub(crate) mod password;
 pub(crate) mod register;
 pub(crate) mod token;
 
