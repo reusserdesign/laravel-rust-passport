@@ -158,6 +158,8 @@ impl<U: OAuthUser> RequestGuard for TokenGuard<U> {
 pub struct Scopes {
     scopes: Vec<String>,
     all: bool,
+    /// Whether only a token a client holds for itself passes, not one acting for a user.
+    client_only: bool,
 }
 
 impl Scopes {
@@ -165,6 +167,7 @@ impl Scopes {
         Self {
             scopes: scopes.into_iter().map(Into::into).collect(),
             all: true,
+            client_only: false,
         }
     }
 
@@ -172,13 +175,32 @@ impl Scopes {
         Self {
             scopes: scopes.into_iter().map(Into::into).collect(),
             all: false,
+            client_only: false,
+        }
+    }
+
+    /// Require a client credentials token, one a client holds for itself rather than for a user,
+    /// with every one of `scopes`. It's for routes that only other services call, as Laravel
+    /// Passport's `EnsureClientIsResourceOwner` middleware is. A token acting for a user gets a
+    /// `401`.
+    ///
+    /// ```ignore
+    /// route.post("/webhooks/orders", orders::sync).middleware(passport::Scopes::client(["orders"]));
+    /// ```
+    pub fn client(scopes: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            client_only: true,
+            ..Self::all(scopes)
         }
     }
 }
 
 impl Middleware for Scopes {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let Some(token) = token(&request).await? else {
+        let Some(token) = token(&request)
+            .await?
+            .filter(|token| !self.client_only || token.user_id.is_none())
+        else {
             return Ok(bearer_error(StatusCode::UNAUTHORIZED, "invalid_token", None));
         };
         let allowed = if self.all {

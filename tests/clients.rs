@@ -232,3 +232,37 @@ async fn purging_keeps_tokens_that_can_still_be_refreshed() {
     let remaining = app.scope(async || AccessToken::query().count().await).await.unwrap();
     assert_eq!(remaining, 1, "the revoked token goes, the live one stays");
 }
+
+#[tokio::test]
+async fn client_only_routes_take_only_client_credentials_tokens() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let (_, user_tokens) = connect(&app, &taylor, "mcp:use").await;
+    let (client_id, secret) = client_credentials(&app, "Reports").await;
+    let token = |scope: &'static str| {
+        let (app, client_id, secret) = (&app, client_id.clone(), secret.clone());
+        async move {
+            let response = app
+                .post("/oauth/token")
+                .form(json!({
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": secret,
+                    "scope": scope,
+                }))
+                .await;
+            response.assert_ok();
+            response.json()["access_token"].clone()
+        }
+    };
+
+    api(&app, "/api/client", &token("mcp:read").await).await.assert_ok();
+    api(&app, "/api/client", &token("mcp:write").await)
+        .await
+        .assert_status(403)
+        .assert_header_contains("www-authenticate", "insufficient_scope");
+    api(&app, "/api/client", &user_tokens["access_token"])
+        .await
+        .assert_status(401)
+        .assert_header_contains("www-authenticate", "invalid_token");
+}

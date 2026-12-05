@@ -117,6 +117,7 @@ pub fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) 
                     .get("/api/token", token)
                     .middleware(Scopes::any(Vec::<String>::new()));
                 route.get("/api/write", token).middleware(Scopes::all(["mcp:write"]));
+                route.get("/api/client", token).middleware(Scopes::client(["mcp:read"]));
                 route
                     .get("/mcp/app", me)
                     .middleware(Authenticate::via::<TokenGuard<User>>());
@@ -232,4 +233,27 @@ pub async fn refresh(app: &Application, client_id: &str, refresh_token: &str) ->
     app.post("/oauth/token")
         .form(json!({ "grant_type": "refresh_token", "client_id": client_id, "refresh_token": refresh_token }))
         .await
+}
+
+/// Make a client credentials client, returning its ID and secret.
+pub async fn client_credentials(app: &Application, name: &str) -> (String, String) {
+    let output = app
+        .command_args(["passport:client", "--name", name, "--client-credentials"])
+        .await;
+    output.assert_successful();
+    let stderr = output.error_output();
+    let mut lines = stderr.lines().map(str::trim);
+    let id = lines
+        .clone()
+        .skip_while(|line| !line.contains("Client ID"))
+        .nth(1)
+        .expect("the command prints the ID")
+        .to_owned();
+    let secret = lines
+        .by_ref()
+        .skip_while(|line| !line.contains("Client secret"))
+        .nth(1)
+        .expect("the command prints the secret")
+        .to_owned();
+    (id, secret)
 }

@@ -130,6 +130,12 @@ routing.api(|route| {
 });
 ```
 
+`Scopes::client` is for routes that only other services call: it takes only a client credentials token, which acts for no user, with every scope it names, and answers `401` to a token that acts for a user:
+
+```rust
+route.post("/webhooks/orders", orders::sync).middleware(passport::Scopes::client(["orders"]));
+```
+
 `passport::token(&request)` returns the request's token, and `token.can(scope)` checks a scope, including those a granted scope implies.
 
 ## Personal access tokens
