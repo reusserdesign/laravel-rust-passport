@@ -9,7 +9,7 @@ use laravel::foundation::ServiceProvider;
 use laravel::http::middleware::Throttle;
 
 use crate::console::{Install, MakeClient, MakeKeys, PruneClients, Purge};
-use crate::guard::TokenGuard;
+use crate::guard::{TokenGuard, UserCheck};
 use crate::http::{authorize, connections, device, metadata, register, token};
 use crate::keys::Keys;
 use crate::{OAuthUser, PassportConfig};
@@ -73,6 +73,7 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
             )
         });
         app.singleton(async |_| Ok(TokenGuard::<U>::new()));
+        app.singleton(async |_| Ok(UserCheck::new::<U>()));
 
         app.commands().add::<Install>();
         app.commands().add::<MakeKeys>();

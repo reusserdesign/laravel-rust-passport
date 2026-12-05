@@ -2,7 +2,10 @@
 //! [`token`] the request carries, and middleware that requires scopes.
 
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use laravel::auth::RequestGuard;
 use laravel::http::{Middleware, Next, Request, Response, StatusCode};
@@ -51,15 +54,53 @@ impl Token {
 }
 
 /// The access token in the request's `Authorization: Bearer` header, if it's signed by this
-/// server, current, and not revoked, and its client is still active. Without one, the API cookie
+/// server, current, and not revoked, its client is still active, and the user it acts for, if
+/// any, can still be found and may still connect the client. Without one, the API cookie
 /// [`CreateFreshApiToken`](crate::CreateFreshApiToken) sets, when the request also carries the
 /// session's CSRF token.
 ///
 /// # Errors
 ///
-/// Fails when the signing key or the database does.
+/// Fails when the signing key, the database, or finding the user does.
 pub async fn token(request: &Request) -> laravel::Result<Option<Token>> {
-    Ok(live_token(request).await?.map(|(token, _)| token))
+    let Some((token, client)) = live_token(request).await? else {
+        return Ok(None);
+    };
+    if let Some(user_id) = token.user_id {
+        let allows = laravel::resolve::<UserCheck>().await?;
+        if !(allows.0)(user_id, client).await? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(token))
+}
+
+type UserCheckFuture = Pin<Box<dyn Future<Output = laravel::Result<bool>> + Send>>;
+
+/// Whether the user a token acts for can still be found and may still connect its client, for
+/// checks such as [`token`] that don't know the application's user type.
+#[derive(Clone)]
+pub(crate) struct UserCheck(Arc<dyn Fn(i64, Option<Client>) -> UserCheckFuture + Send + Sync>);
+
+impl UserCheck {
+    pub(crate) fn new<U: OAuthUser>() -> Self {
+        Self(Arc::new(|user_id, client| {
+            Box::pin(async move { Ok(allowed_user::<U>(user_id, client.as_ref()).await?.is_some()) })
+        }))
+    }
+}
+
+impl fmt::Debug for UserCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UserCheck")
+    }
+}
+
+/// The user `user_id`, if they can still be found and, with a client, may still connect it.
+async fn allowed_user<U: OAuthUser>(user_id: i64, client: Option<&Client>) -> laravel::Result<Option<U>> {
+    Ok(U::find_oauth_user(user_id)
+        .await?
+        .filter(|user| client.is_none_or(|client| user.may_connect(client))))
 }
 
 async fn live_token(request: &Request) -> laravel::Result<Option<(Token, Option<Client>)>> {
@@ -138,9 +179,7 @@ impl<U: OAuthUser> RequestGuard for TokenGuard<U> {
         let Some(user_id) = token.user_id else {
             return Ok(None);
         };
-        Ok(U::find_oauth_user(user_id)
-            .await?
-            .filter(|user| client.as_ref().is_none_or(|client| user.may_connect(client))))
+        allowed_user::<U>(user_id, client.as_ref()).await
     }
 }
 
