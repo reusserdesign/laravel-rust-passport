@@ -1,4 +1,5 @@
-//! The `passport:keys`, `passport:client`, `passport:purge`, and `passport:prune-clients` commands.
+//! The `passport:install`, `passport:keys`, `passport:client`, `passport:purge`, and
+//! `passport:prune-clients` commands.
 
 use laravel::console::{Console, clap};
 use laravel::db::Json;
@@ -30,17 +31,58 @@ impl MakeKeys {
             return Ok(1);
         }
 
-        let (private_pem, public_pem) = laravel::task::spawn_blocking(|| Keys::generate().to_pem()).await??;
-        std::fs::create_dir_all(&storage)?;
-        std::fs::write(&private, private_pem)?;
-        std::fs::write(&public, public_pem)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600))?;
+        write_keys(&storage).await?;
+        console.success("Passport's keys are ready. Keep them out of git, and the same on every server.");
+        Ok(0)
+    }
+}
+
+/// Make a key pair and write it to the key files under `storage`.
+async fn write_keys(storage: &std::path::Path) -> laravel::Result<()> {
+    let (private_pem, public_pem) = laravel::task::spawn_blocking(|| Keys::generate().to_pem()).await??;
+    std::fs::create_dir_all(storage)?;
+    let private = storage.join(PRIVATE_KEY_FILE);
+    std::fs::write(&private, private_pem)?;
+    std::fs::write(storage.join(PUBLIC_KEY_FILE), public_pem)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Ready Passport in one step: create the signing keys, unless they exist or come from the
+/// environment, and the personal access client, unless there is one. Run the migrations first.
+#[derive(clap::Parser)]
+#[command(name = "passport:install")]
+pub struct Install;
+
+#[laravel::console::command]
+impl Install {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let storage = laravel::config().app.storage_path("");
+        if crate::config::config().private_key.is_some() {
+            console.info("The signing key comes from PASSPORT_PRIVATE_KEY.");
+        } else if storage.join(PRIVATE_KEY_FILE).exists() || storage.join(PUBLIC_KEY_FILE).exists() {
+            console.info("The signing keys already exist.");
+        } else {
+            write_keys(&storage).await?;
+            console.success("Created the signing keys. Keep them out of git, and the same on every server.");
         }
 
-        console.success("Passport's keys are ready. Keep them out of git, and the same on every server.");
+        if crate::personal_access_client().await?.is_some() {
+            console.info("The personal access client already exists.");
+        } else {
+            create!(Client {
+                name: "Personal Access Client",
+                secret: None::<laravel::hash::PasswordHash>,
+                redirect_uris: Json(Vec::<String>::new()),
+                grant_types: Json(vec![crate::PERSONAL_ACCESS.to_owned()]),
+            })
+            .await?;
+            console.success("Created the personal access client.");
+        }
         Ok(0)
     }
 }
@@ -139,12 +181,27 @@ pub struct Purge {
     /// Keep records that expired or were revoked within this many days.
     #[arg(long, default_value_t = 7)]
     days: i64,
+    /// Keep records that expired or were revoked within this many hours, in place of --days.
+    #[arg(long)]
+    hours: Option<i64>,
+    /// Only delete revoked tokens.
+    #[arg(long)]
+    revoked: bool,
+    /// Only delete expired codes and tokens.
+    #[arg(long)]
+    expired: bool,
 }
 
 #[laravel::console::command]
 impl Purge {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
-        let (codes, tokens, refresh_tokens) = purge(self.days).await?;
+        let hours = self.hours.filter(|hours| *hours > 0).unwrap_or(self.days.max(0) * 24);
+        // Without either flag, both kinds go.
+        let kinds = Purgeable {
+            revoked: self.revoked || !self.expired,
+            expired: self.expired || !self.revoked,
+        };
+        let (codes, tokens, refresh_tokens) = purge(hours_ago(hours), kinds).await?;
         console.success(format!(
             "Deleted {codes} authorization codes, {tokens} access tokens, and {refresh_tokens} refresh tokens."
         ));
@@ -152,33 +209,52 @@ impl Purge {
     }
 }
 
-pub(crate) async fn purge(days: i64) -> laravel::Result<(u64, u64, u64)> {
-    let cutoff = before(days);
-    let codes = AuthCode::query()
-        .filter(AuthCode::expires_at.lt(cutoff))
-        .delete()
-        .await?
-        + DeviceCode::query()
-            .filter(DeviceCode::expires_at.lt(cutoff))
+/// Which records `passport:purge` deletes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Purgeable {
+    pub revoked: bool,
+    pub expired: bool,
+}
+
+pub(crate) async fn purge(cutoff: Timestamp, kinds: Purgeable) -> laravel::Result<(u64, u64, u64)> {
+    let codes = if kinds.expired {
+        AuthCode::query()
+            .filter(AuthCode::expires_at.lt(cutoff))
             .delete()
-            .await?;
+            .await?
+            + DeviceCode::query()
+                .filter(DeviceCode::expires_at.lt(cutoff))
+                .delete()
+                .await?
+    } else {
+        0
+    };
 
     // An access token stays while a refresh token can still replace it.
     let refreshable = RefreshToken::query()
         .filter(RefreshToken::revoked.eq(false) & RefreshToken::expires_at.is_future())
         .select_column(RefreshToken::access_token_id);
+    let expired = AccessToken::expires_at.lt(cutoff);
+    let revoked = AccessToken::revoked.eq(true) & AccessToken::updated_at.lt(cutoff);
+    let stale = match (kinds.revoked, kinds.expired) {
+        (true, true) => expired | revoked,
+        (true, false) => revoked,
+        _ => expired,
+    };
     let tokens = AccessToken::query()
-        .filter(
-            AccessToken::id.is_not_in(refreshable)
-                & (AccessToken::expires_at.lt(cutoff)
-                    | (AccessToken::revoked.eq(true) & AccessToken::updated_at.lt(cutoff))),
-        )
+        .filter(AccessToken::id.is_not_in(refreshable) & stale)
         .delete()
         .await?;
 
+    // Refresh tokens whose access token is gone always go: nothing can use them.
     let remaining = AccessToken::query().select_column(AccessToken::id);
+    let orphaned = RefreshToken::access_token_id.is_not_in(remaining);
     let refresh_tokens = RefreshToken::query()
-        .filter(RefreshToken::expires_at.lt(cutoff) | RefreshToken::access_token_id.is_not_in(remaining))
+        .filter(if kinds.expired {
+            RefreshToken::expires_at.lt(cutoff) | orphaned
+        } else {
+            orphaned
+        })
         .delete()
         .await?;
     Ok((codes, tokens, refresh_tokens))
@@ -274,7 +350,11 @@ async fn delete_client(client: Client) -> laravel::Result<()> {
 }
 
 fn before(days: i64) -> Timestamp {
+    hours_ago(days.max(0) * 24)
+}
+
+fn hours_ago(hours: i64) -> Timestamp {
     now()
-        .checked_sub(SignedDuration::from_hours(days.max(0) * 24))
+        .checked_sub(SignedDuration::from_hours(hours.max(0)))
         .unwrap_or(Timestamp::MIN)
 }

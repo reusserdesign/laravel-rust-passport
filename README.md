@@ -41,11 +41,11 @@ fn may_connect(&self, _client: &passport::Client) -> bool {
 }
 ```
 
-Then create the signing keys and run the migrations, which the provider registers:
+Then run the migrations, which the provider registers, and create the signing keys and the personal access client:
 
 ```shell
-laravel passport:keys
 laravel migrate
+laravel passport:install
 ```
 
 ## Configuration
@@ -196,11 +196,12 @@ A package's listeners are discovered only in the application's own crate, so put
 
 | Command | |
 | --- | --- |
+| `passport:install` | Create the signing keys, unless they exist or come from the environment, and the personal access client, unless there is one. |
 | `passport:keys [--force]` | Create the signing keys. `--force` replaces them and ends every grant. |
 | `passport:client --name=... [--redirect-uri=...]... [--public] [--client-credentials] [--skip-consent] [--user=ID]` | Create a client. The secret is shown once. |
 | `passport:client --personal [--name=...]` | Create the personal access client. |
 | `passport:client --device --name=... [--public]` | Create a client for devices. |
-| `passport:purge [--days=7]` | Delete expired and revoked codes and tokens. Scheduled daily. |
+| `passport:purge [--days=7] [--hours=N] [--revoked] [--expired]` | Delete expired and revoked codes and tokens. `--hours` replaces `--days`, and `--revoked` or `--expired` deletes only that kind. Scheduled daily. |
 | `passport:prune-clients [--days=7] [--force]` | Delete registered clients without a live token. Scheduled weekly. |
 
 ## Testing an application

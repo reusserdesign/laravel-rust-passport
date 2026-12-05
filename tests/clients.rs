@@ -1,5 +1,6 @@
 mod support;
 
+use laravel::model::update;
 use laravel::testing::prelude::*;
 use passport::models::{AccessToken, Client};
 use support::*;
@@ -265,4 +266,64 @@ async fn client_only_routes_take_only_client_credentials_tokens() {
         .await
         .assert_status(401)
         .assert_header_contains("www-authenticate", "invalid_token");
+}
+
+#[tokio::test]
+async fn purging_can_take_only_revoked_or_only_expired_tokens() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    app.command("passport:client --personal").await.assert_successful();
+    let (revoked, expired) = app
+        .scope(async || {
+            let revoked = passport::create_token(taylor.id, "Revoked", ["mcp:read"]).await?;
+            passport::revoke_token(taylor.id, &revoked.token.id).await?;
+            let expired = passport::create_token(taylor.id, "Expired", ["mcp:read"]).await?;
+            let past = laravel::now().timestamp() - laravel::time::SignedDuration::from_hours(2);
+            update!(AccessToken::query().filter(AccessToken::id.eq(&expired.token.id)) { expires_at: past }).await?;
+            Ok::<_, laravel::Error>((revoked.token.id, expired.token.id))
+        })
+        .await
+        .unwrap();
+    let exists = |id: String| {
+        let app = &app;
+        async move { app.scope(async || AccessToken::find(id).await).await.unwrap().is_some() }
+    };
+
+    // The expired token expired two hours ago, so a three hour window keeps it.
+    app.command("passport:purge --expired --hours=3")
+        .await
+        .assert_successful();
+    assert!(exists(expired.clone()).await);
+
+    app.command("passport:purge --expired --hours=1")
+        .await
+        .assert_successful();
+    assert!(!exists(expired).await);
+    assert!(exists(revoked.clone()).await, "--expired leaves revoked tokens");
+
+    app.command("passport:purge --revoked --days=0")
+        .await
+        .assert_successful();
+    assert!(!exists(revoked).await);
+}
+
+#[tokio::test]
+async fn installing_makes_the_personal_access_client_once() {
+    let app = app_with(|config| {
+        config.section_mut::<passport::PassportConfig>().private_key = Some("from the environment".to_owned());
+    });
+    app.command("migrate").await.assert_successful();
+
+    let first = app.command("passport:install").await;
+    first.assert_successful();
+    assert!(format!("{}{}", first.output(), first.error_output()).contains("PASSPORT_PRIVATE_KEY"));
+    app.command("passport:install").await.assert_successful();
+
+    let clients = app.scope(async || Client::query().count().await).await.unwrap();
+    assert_eq!(clients, 1);
+    let client = app
+        .scope(async || passport::personal_access_client().await)
+        .await
+        .unwrap();
+    assert!(client.is_some());
 }
