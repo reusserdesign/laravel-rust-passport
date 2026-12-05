@@ -475,3 +475,28 @@ async fn users_see_and_disconnect_their_connected_apps() {
         .await
         .assert_json_count(0);
 }
+
+#[tokio::test]
+async fn prompt_login_signs_the_user_in_again() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let client_id = register(&app).await;
+    let url = format!("{}&prompt=login", authorize_url(&client_id, "mcp:use"));
+    let signed_in = app.post(format!("/test/login/{}", taylor.id)).await;
+    signed_in.assert_ok();
+
+    let prompted = app.get(&url).with_cookies_from(&signed_in).await;
+    prompted.assert_redirect_to("http://localhost/login").assert_guest();
+
+    let again = app
+        .post(format!("/test/login/{}", taylor.id))
+        .with_cookies_from(&prompted)
+        .await;
+    app.get(&url)
+        .header("x-inertia", "true")
+        .with_cookies_from(&again)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("oauth/authorize");
+}

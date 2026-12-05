@@ -92,7 +92,7 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
         app.routing().web(|route| {
             route
                 .get("/oauth/authorize", authorize::show::<U>)
-                .middleware((authorize::PromptNone, Authenticate));
+                .middleware((authorize::Prompt::<U>::new(), Authenticate));
             route.middleware(Authenticate).group(|route| {
                 route.post("/oauth/authorize", authorize::approve::<U>);
                 route.post("/oauth/authorize/deny", authorize::deny::<U>);

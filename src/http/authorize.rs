@@ -6,8 +6,9 @@
 //! such as after its session ended, gets the `oauth/authorize-expired` page with a `409`.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 
-use laravel::auth::Authenticated;
+use laravel::auth::{Auth, Authenticated};
 use laravel::db::Json;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::inertia::{self, props};
@@ -85,19 +86,56 @@ enum Rejection {
     },
 }
 
-/// Answers a guest's authorization request that asked not to be prompted (`prompt=none`) with
-/// `login_required`, rather than the login page that [`Authenticate`](laravel::auth::Authenticate)
-/// sends other guests to.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PromptNone;
+/// The session key set while a `prompt=login` request waits for the user to sign in again.
+const PROMPTED_FOR_LOGIN: &str = "passport.prompted_for_login";
 
-impl Middleware for PromptNone {
+/// Handles the `prompt` parameter before [`Authenticate`](laravel::auth::Authenticate) does, for
+/// the application's user model `U`. A guest's `prompt=none` request gets `login_required`
+/// rather than the login page. A signed-in user's `prompt=login` request signs them out, so
+/// [`Authenticate`](laravel::auth::Authenticate) sends them to the login page and back, as
+/// Laravel Passport does.
+pub(crate) struct Prompt<U>(PhantomData<fn() -> U>);
+
+impl<U> Prompt<U> {
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<U> Clone for Prompt<U> {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl<U> std::fmt::Debug for Prompt<U> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Prompt")
+    }
+}
+
+impl<U: OAuthUser> Middleware for Prompt<U> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let query = query(&request);
-        let prompt_none = query
+        let prompt: Vec<&str> = query
             .get("prompt")
-            .is_some_and(|prompt| prompt.split_whitespace().any(|p| p == "none"));
-        if !prompt_none || request.authenticated().await? {
+            .map(|prompt| prompt.split_whitespace().collect())
+            .unwrap_or_default();
+        let authenticated = request.authenticated().await?;
+        // `none` overrides every other value.
+        if prompt.contains(&"login") && !prompt.contains(&"none") && authenticated {
+            if request.session()?.get::<bool>(PROMPTED_FOR_LOGIN) == Some(true) {
+                return Ok(next.run(request).await);
+            }
+            // `Auth` comes from the request's parts, which a middleware reaches by taking the
+            // request apart.
+            let (parts, body) = request.into_http().into_parts();
+            Auth::<U>::of(&parts).await?.logout().await?;
+            let request = Request::from_http(laravel::axum::http::Request::from_parts(parts, body));
+            request.session()?.put(PROMPTED_FOR_LOGIN, true);
+            return Ok(next.run(request).await);
+        }
+        if !prompt.contains(&"none") || authenticated {
             return Ok(next.run(request).await);
         }
         match validate(&query).await {
@@ -121,6 +159,7 @@ pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
         .get("prompt")
         .map(|p| p.split_whitespace().collect())
         .unwrap_or_default();
+    request.session()?.forget(PROMPTED_FOR_LOGIN);
 
     let client = Client::find_active(&pending.client_id)
         .await?

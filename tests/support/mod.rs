@@ -55,6 +55,16 @@ async fn login() -> &'static str {
     "Log in"
 }
 
+/// Sign in through the session, as a login form does.
+async fn log_in_as(
+    auth: laravel::auth::Auth<User>,
+    laravel::routing::Params(id): laravel::routing::Params<i64>,
+) -> laravel::Result<&'static str> {
+    let user = User::find(id).await?.expect("the user exists");
+    auth.login(&user).await?;
+    Ok("Signed in")
+}
+
 async fn me(user: Authenticated<User>) -> laravel::http::Json<Value> {
     laravel::http::Json(json!({ "id": user.id, "email": user.email }))
 }
@@ -123,6 +133,7 @@ pub fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) 
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route.get("/login", login);
+                route.post("/test/login/{id}", log_in_as);
             });
             routing.routes(|route| {
                 route
