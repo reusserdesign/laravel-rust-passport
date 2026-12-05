@@ -139,6 +139,18 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
             "The redirect URI doesn't match the authorization request.",
         )));
     }
+    // A verifier for a code without a challenge means the code isn't the one the client asked
+    // for, as in a code injection (RFC 9700 §2.1.1).
+    if record.code_challenge.is_none()
+        && input
+            .code_verifier
+            .as_deref()
+            .is_some_and(|verifier| !verifier.is_empty())
+    {
+        return Ok(Err(OAuthError::invalid_grant(
+            "The authorization request had no PKCE code challenge.",
+        )));
+    }
     if let Some(challenge) = &record.code_challenge {
         let Some(verifier) = input.code_verifier.as_deref() else {
             return Ok(Err(OAuthError::new(
