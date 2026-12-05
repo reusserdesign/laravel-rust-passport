@@ -327,3 +327,76 @@ async fn installing_makes_the_personal_access_client_once() {
         .unwrap();
     assert!(client.is_some());
 }
+
+#[tokio::test]
+async fn a_new_secret_replaces_the_old_one() {
+    let app = app();
+    taylor(&app).await;
+    let new = app
+        .scope(async || passport::clients::create_client_credentials_client("Reports").await)
+        .await
+        .unwrap();
+    let old_secret = new.plain_secret.clone().unwrap();
+    let regenerated = app
+        .scope(async || passport::clients::regenerate_secret(&new.client).await)
+        .await
+        .unwrap();
+    let token = |secret: String| {
+        app.post("/oauth/token").form(json!({
+            "grant_type": "client_credentials",
+            "client_id": new.client.id.to_string(),
+            "client_secret": secret,
+        }))
+    };
+
+    token(old_secret).await.assert_status(401);
+    token(regenerated.plain_secret.unwrap()).await.assert_ok();
+}
+
+#[tokio::test]
+async fn deleting_a_client_revokes_its_tokens() {
+    let app = app();
+    let taylor = taylor(&app).await;
+    let (client_id, tokens) = connect(&app, &taylor, "mcp:use").await;
+
+    app.scope(async || {
+        let client = Client::find_active(&client_id).await?.unwrap();
+        passport::clients::delete(&client).await
+    })
+    .await
+    .unwrap();
+
+    api(&app, "/api/me", &tokens["access_token"]).await.assert_status(401);
+    let left = app.scope(async || Client::find_active(&client_id).await).await.unwrap();
+    assert!(left.is_none());
+}
+
+#[tokio::test]
+async fn the_client_command_makes_password_and_implicit_clients() {
+    let app = app();
+    taylor(&app).await;
+
+    app.command_args(["passport:client", "--name", "CLI", "--password"])
+        .await
+        .assert_successful();
+    app.command_args([
+        "passport:client",
+        "--name",
+        "SPA",
+        "--implicit",
+        "--redirect-uri",
+        REDIRECT_URI,
+    ])
+    .await
+    .assert_successful();
+
+    let clients = app
+        .scope(async || Client::query().order_by(Client::name.asc()).get().await)
+        .await
+        .unwrap();
+    assert_eq!(clients[0].name, "CLI");
+    assert_eq!(clients[0].grant_types.0, ["password", "refresh_token"]);
+    assert!(clients[0].confidential());
+    assert_eq!(clients[1].grant_types.0, ["implicit"]);
+    assert!(!clients[1].confidential());
+}

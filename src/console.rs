@@ -2,10 +2,10 @@
 //! `passport:prune-clients` commands.
 
 use laravel::console::{Console, clap};
-use laravel::db::Json;
-use laravel::model::create;
+use laravel::model::update;
 use laravel::time::{SignedDuration, Timestamp};
 
+use crate::clients;
 use crate::keys::{Keys, PRIVATE_KEY_FILE, PUBLIC_KEY_FILE};
 use crate::models::{AccessToken, AuthCode, Client, DeviceCode, RefreshToken};
 use crate::tokens::now;
@@ -74,13 +74,7 @@ impl Install {
         if crate::personal_access_client().await?.is_some() {
             console.info("The personal access client already exists.");
         } else {
-            create!(Client {
-                name: "Personal Access Client",
-                secret: None::<laravel::hash::PasswordHash>,
-                redirect_uris: Json(Vec::<String>::new()),
-                grant_types: Json(vec![crate::PERSONAL_ACCESS.to_owned()]),
-            })
-            .await?;
+            crate::clients::create_personal_access_client("Personal Access Client").await?;
             console.success("Created the personal access client.");
         }
         Ok(0)
@@ -111,6 +105,13 @@ pub struct MakeClient {
     /// authorization grant.
     #[arg(long, conflicts_with_all = ["client_credentials", "personal", "redirect_uris"])]
     device: bool,
+    /// A client for the password grant, which works only with `PASSPORT_PASSWORD_GRANT` on.
+    #[arg(long, conflicts_with_all = ["client_credentials", "personal", "device", "redirect_uris"])]
+    password: bool,
+    /// A public client for the implicit grant, which works only with `PASSPORT_IMPLICIT_GRANT`
+    /// on.
+    #[arg(long, conflicts_with_all = ["client_credentials", "personal", "device", "password", "public"])]
+    implicit: bool,
     /// Approve users' requests without a consent screen, for the application's own clients.
     #[arg(long)]
     skip_consent: bool,
@@ -130,16 +131,8 @@ impl MakeClient {
                 return Ok(1);
             }
         };
-        let grant_types: Vec<String> = if self.personal {
-            vec![crate::PERSONAL_ACCESS.into()]
-        } else if self.device {
-            vec![crate::DEVICE_CODE.into(), "refresh_token".into()]
-        } else if self.client_credentials {
-            vec!["client_credentials".into()]
-        } else {
-            vec!["authorization_code".into(), "refresh_token".into()]
-        };
-        if !self.personal && !self.device && !self.client_credentials && self.redirect_uris.is_empty() {
+        let signs_users_in = !self.personal && !self.device && !self.client_credentials && !self.password;
+        if signs_users_in && self.redirect_uris.is_empty() {
             console.error("A client that signs users in needs at least one --redirect-uri.");
             return Ok(1);
         }
@@ -148,21 +141,29 @@ impl MakeClient {
             return Ok(1);
         }
 
-        // The personal access client authenticates nowhere, so it keeps no secret.
-        let secret = (!self.public && !self.personal).then(crate::tokens::secret);
-        let hash = match &secret {
-            Some(secret) => Some(laravel::hash::make(secret).await?),
-            None => None,
+        let new = if self.personal {
+            clients::create_personal_access_client(name).await?
+        } else if self.device {
+            clients::create_device_client(name, !self.public).await?
+        } else if self.client_credentials {
+            clients::create_client_credentials_client(name).await?
+        } else if self.password {
+            clients::create_password_client(name, !self.public).await?
+        } else if self.implicit {
+            clients::create_implicit_client(name, self.redirect_uris, self.user).await?
+        } else {
+            clients::create_authorization_code_client(name, self.redirect_uris, !self.public, self.user).await?
         };
-        let client = create!(Client {
-            user_id: self.user,
-            name: name,
-            secret: hash,
-            redirect_uris: Json(self.redirect_uris),
-            grant_types: Json(grant_types),
-            skips_consent: self.skip_consent,
-        })
-        .await?;
+        let mut client = new.client;
+        if self.skip_consent || (self.user.is_some() && client.user_id.is_none()) {
+            let user_id = self.user;
+            update!(client {
+                skips_consent: self.skip_consent,
+                user_id: user_id,
+            })
+            .await?;
+        }
+        let secret = new.plain_secret;
 
         console.success("Client created.");
         console.note("Client ID", client.id.to_string());

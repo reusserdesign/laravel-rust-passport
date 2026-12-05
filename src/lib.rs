@@ -54,6 +54,7 @@
 //! Signing keys come from `PASSPORT_PRIVATE_KEY`, or the files `passport:keys` writes. Tests
 //! need neither: in the `testing` environment, a key is made once per process.
 
+pub mod clients;
 mod config;
 mod console;
 mod cookie;
