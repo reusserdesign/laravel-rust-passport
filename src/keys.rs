@@ -122,14 +122,31 @@ impl Keys {
 
     /// Sign `claims` as an RS256 JWT.
     pub(crate) fn sign(&self, claims: &Value) -> laravel::Result<String> {
+        self.sign_with_header(&serde_json::Map::new(), claims)
+    }
+
+    /// Sign `claims` as an RS256 JWT whose header has `header`'s fields over `typ: JWT` and this
+    /// key's `kid`, such as a different `kid` or a `typ` of `logout+jwt`. `alg` is always `RS256`.
+    /// For packages that issue tokens of their own with Passport's key, such as OpenID Connect's
+    /// ID tokens.
+    ///
+    /// # Errors
+    ///
+    /// Fails for keys that can only verify.
+    pub fn sign_with_header(&self, header: &serde_json::Map<String, Value>, claims: &Value) -> laravel::Result<String> {
         let private = self
             .private
             .as_ref()
             .ok_or_else(|| laravel::Error::msg("Passport has only a public key, so it can't sign tokens."))?;
-        let header = json!({ "typ": "JWT", "alg": "RS256", "kid": self.kid });
+        let mut fields = serde_json::Map::new();
+        fields.insert("typ".to_owned(), json!("JWT"));
+        fields.insert("alg".to_owned(), json!("RS256"));
+        fields.insert("kid".to_owned(), json!(self.kid));
+        fields.extend(header.clone());
+        fields.insert("alg".to_owned(), json!("RS256"));
         let input = format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header)?),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fields)?),
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?)
         );
         let signature = private
@@ -141,6 +158,26 @@ impl Keys {
     /// The claims of a JWT these keys signed, if its signature is good and it's current at `now`
     /// (seconds since the epoch).
     pub(crate) fn verify(&self, token: &str, now: i64) -> Option<Value> {
+        let claims = self.verify_signature(token)?;
+        // lcobucci/jwt, which Laravel Passport signs with, writes times with microseconds.
+        #[allow(clippy::cast_possible_truncation)]
+        let time = |name: &str| {
+            let value = claims.get(name)?;
+            value
+                .as_i64()
+                .or_else(|| value.as_f64().map(|seconds| seconds.floor() as i64))
+        };
+        if time("exp").is_none_or(|exp| now >= exp + LEEWAY) || time("nbf").is_some_and(|nbf| now + LEEWAY < nbf) {
+            return None;
+        }
+        Some(claims)
+    }
+
+    /// The claims of an RS256 JWT these keys signed, if its signature is good, whatever its
+    /// times say. For tokens whose expiry doesn't matter to the check, such as an ID token a
+    /// client presents as a hint when its user logs out.
+    #[must_use]
+    pub fn verify_signature(&self, token: &str) -> Option<Value> {
         let mut parts = token.split('.');
         let (Some(header), Some(payload), Some(signature), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -156,20 +193,7 @@ impl Keys {
         self.public
             .pkcs1v15_verify::<Sha256>(input.as_bytes(), &signature)
             .ok()?;
-
-        let claims: Value = decode(payload).filter(Value::is_object)?;
-        // lcobucci/jwt, which Laravel Passport signs with, writes times with microseconds.
-        #[allow(clippy::cast_possible_truncation)]
-        let time = |name: &str| {
-            let value = claims.get(name)?;
-            value
-                .as_i64()
-                .or_else(|| value.as_f64().map(|seconds| seconds.floor() as i64))
-        };
-        if time("exp").is_none_or(|exp| now >= exp + LEEWAY) || time("nbf").is_some_and(|nbf| now + LEEWAY < nbf) {
-            return None;
-        }
-        Some(claims)
+        decode(payload).filter(Value::is_object)
     }
 
     /// The public key as a JSON Web Key Set, for `/.well-known/jwks.json`.
@@ -246,6 +270,30 @@ mod tests {
         let claims = URL_SAFE_NO_PAD.encode(br#"{"sub":"1","exp":1000}"#);
 
         assert!(keys.verify(&format!("{header}.{claims}."), 900).is_none());
+    }
+
+    #[test]
+    fn headers_can_change_but_the_algorithm_cannot() {
+        let keys = test_keys();
+        let mut header = serde_json::Map::new();
+        header.insert("kid".to_owned(), json!("other"));
+        header.insert("typ".to_owned(), json!("logout+jwt"));
+        header.insert("alg".to_owned(), json!("none"));
+        let token = keys.sign_with_header(&header, &json!({ "sub": "1" })).unwrap();
+        let header = decode(token.split('.').next().unwrap()).unwrap();
+
+        assert_eq!(header, json!({ "typ": "logout+jwt", "alg": "RS256", "kid": "other" }));
+        assert_eq!(keys.verify_signature(&token).unwrap()["sub"], "1");
+    }
+
+    #[test]
+    fn signatures_check_without_times() {
+        let keys = test_keys();
+        let token = keys.sign(&json!({ "sub": "1", "exp": 1_000 })).unwrap();
+
+        assert!(keys.verify(&token, 5_000).is_none());
+        assert_eq!(keys.verify_signature(&token).unwrap()["sub"], "1");
+        assert!(keys.verify_signature(&format!("{token}x")).is_none());
     }
 
     #[test]
