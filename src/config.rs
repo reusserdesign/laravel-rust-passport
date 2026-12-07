@@ -82,6 +82,8 @@ pub struct PassportConfig {
     /// their clients and tokens: `/oauth/clients`, `/oauth/scopes`, `/oauth/tokens`, and
     /// `/oauth/personal-access-tokens`. Off unless `PASSPORT_JSON_API` is set.
     pub json_api: bool,
+    /// Packages that add to what Passport issues, such as OpenID Connect's ID tokens.
+    pub extensions: crate::extension::Extensions,
 }
 
 /// Dynamic client registration ([RFC 7591](https://datatracker.ietf.org/doc/html/rfc7591)).
@@ -184,6 +186,7 @@ impl PassportConfig {
             password_grant: env.get("PASSPORT_PASSWORD_GRANT").unwrap_or(false),
             implicit_grant: env.get("PASSPORT_IMPLICIT_GRANT").unwrap_or(false),
             json_api: env.get("PASSPORT_JSON_API").unwrap_or(false),
+            extensions: crate::extension::Extensions::default(),
         }
     }
 

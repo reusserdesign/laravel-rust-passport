@@ -24,6 +24,10 @@ pub(crate) struct AuthCodePayload {
     /// The resource the tokens are for (RFC 8707), which this package adds. PHP ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// What [extensions](crate::extension::Extension) carry in the code, such as OpenID Connect's
+    /// `nonce`, and any other field a PHP application wrote, kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What a refresh token holds.
@@ -97,5 +101,14 @@ mod tests {
         assert_eq!(read(payload("\"7\"")).as_deref(), Some("7"));
         assert_eq!(read(payload("7")).as_deref(), Some("7"));
         assert_eq!(read(payload("null")), None);
+    }
+
+    #[test]
+    fn codes_keep_fields_they_dont_know() {
+        let json = r#"{"client_id":"c","redirect_uri":null,"auth_code_id":"a","scopes":[],"user_id":"1","expire_time":1,"code_challenge":null,"code_challenge_method":null,"nonce":"n"}"#;
+        let payload: AuthCodePayload = serde_json::from_str(json).unwrap();
+
+        assert_eq!(payload.extra["nonce"], "n");
+        assert_eq!(serde_json::to_value(&payload).unwrap()["nonce"], "n");
     }
 }

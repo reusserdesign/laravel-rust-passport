@@ -242,6 +242,12 @@ async fn audit(event: laravel::event::Event<passport::AccessTokenCreated>) -> la
 
 A package's listeners are discovered only in the application's own crate, so put this one there.
 
+## Extending Passport
+
+Packages that build on Passport, such as [laravel-rust-passport-oidc](https://github.com/reusserdesign/laravel-rust-passport-oidc) for OpenID Connect, implement `passport::extension::Extension` and add it to `PassportConfig::extensions`. An extension may carry fields from the authorization request in the authorization code, such as a `nonce`, which it gets back at the token endpoint, and add fields to the token endpoint's answer, such as an `id_token`. The code is encrypted, so clients can't read or change what it carries, and a PHP application sharing the database keeps the fields as they are.
+
+`Keys::sign_with_header` signs other tokens with Passport's key, such as with a different `kid` or `typ`, and `Keys::verify_signature` checks one's signature without its times.
+
 ## Commands
 
 | Command | |

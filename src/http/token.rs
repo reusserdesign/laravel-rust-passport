@@ -127,8 +127,31 @@ async fn exchange(
         )),
         None => Err(OAuthError::new("invalid_request", "The request names no grant type.")),
     };
-    Ok(issued.map(|issued| no_store(Response::new(Json(issued)))))
+    let mut issued = match issued {
+        Ok(issued) => issued,
+        Err(error) => return Ok(Err(error)),
+    };
+    let fields = crate::extension::token_response_fields(&crate::extension::IssuedToken {
+        grant_type: input.grant_type.as_deref().unwrap_or_default(),
+        client: &client,
+        user_id: issued.record.user_id,
+        scopes: &issued.record.scopes,
+        access_token: &issued.access_token,
+        expires_in: issued.expires_in,
+        authorization: &issued.authorization,
+        keys,
+    })
+    .await?;
+    issued.extra.extend(
+        fields
+            .into_iter()
+            .filter(|(name, _)| !RESERVED_FIELDS.contains(&name.as_str())),
+    );
+    Ok(Ok(no_store(Response::new(Json(issued)))))
 }
+
+/// The fields of a token response that extensions can't replace.
+const RESERVED_FIELDS: [&str; 5] = ["token_type", "expires_in", "access_token", "refresh_token", "scope"];
 
 pub(crate) type Granted = laravel::Result<Result<crate::tokens::Issued, OAuthError>>;
 
@@ -211,7 +234,9 @@ async fn authorization_code(client: &Client, input: &TokenRequest, keys: &Keys) 
         refresh: client.has_grant_type("refresh_token"),
         ..Grant::new(client, Some(record.user_id), record.scopes.0)
     };
-    Ok(Ok(issue(keys, grant).await?))
+    let mut issued = issue(keys, grant).await?;
+    issued.authorization = payload.extra;
+    Ok(Ok(issued))
 }
 
 async fn refresh_token(client: &Client, input: &TokenRequest, keys: &Keys) -> Granted {

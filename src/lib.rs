@@ -61,6 +61,7 @@ mod console;
 mod cookie;
 mod crypt;
 mod events;
+pub mod extension;
 mod guard;
 mod http;
 mod keys;

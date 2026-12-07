@@ -23,6 +23,12 @@ pub(crate) struct Issued {
     /// The access token's record.
     #[serde(skip)]
     pub record: AccessToken,
+    /// What the authorization code carried for [extensions](crate::extension::Extension).
+    #[serde(skip)]
+    pub authorization: crate::extension::Fields,
+    /// Fields extensions add to the answer, such as `id_token`.
+    #[serde(flatten)]
+    pub extra: crate::extension::Fields,
 }
 
 /// A random secret for a code or token: 64 letters and digits, about 380 bits.
@@ -193,6 +199,8 @@ pub(crate) async fn issue(keys: &Keys, grant: Grant<'_>) -> laravel::Result<Issu
         refresh_token,
         scope: scopes.join(" "),
         record,
+        authorization: crate::extension::Fields::new(),
+        extra: crate::extension::Fields::new(),
     })
 }
 

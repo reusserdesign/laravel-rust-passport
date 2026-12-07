@@ -61,6 +61,9 @@ pub(crate) struct Pending {
     /// redirect URI, which anyone could have registered when any redirect domain is allowed.
     #[serde(skip)]
     pub error_page: bool,
+    /// What [extensions](crate::extension::Extension) carry in the code.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: crate::extension::Fields,
 }
 
 impl Pending {
@@ -185,8 +188,17 @@ pub async fn show<U: OAuthUser>(user: Authenticated<U>, request: Request) -> lar
         return Err(laravel::abort_with(403, "You can't connect this application."));
     }
 
+    let extra = crate::extension::authorization_fields(&crate::extension::Authorization {
+        request: &request,
+        client: &client,
+        user_id: user.auth_id(),
+        scopes: &pending.scopes,
+        params: &query,
+    })
+    .await?;
     let pending = Pending {
         user_id: user.auth_id(),
+        extra,
         ..pending
     };
     if !prompt.contains(&"consent")
@@ -357,6 +369,7 @@ async fn approve_pending(request: &Request, pending: &Pending, scopes: Vec<Strin
         code_challenge: pending.code_challenge.clone(),
         code_challenge_method: pending.code_challenge_method.clone(),
         resource: pending.resource.clone(),
+        extra: pending.extra.clone(),
     })?;
 
     let url = pending.answer(&[("code", Some(&code)), ("state", pending.state.as_deref())]);
@@ -534,6 +547,7 @@ async fn validate(query: &HashMap<String, String>) -> Result<Pending, Rejection>
         created_at: now().as_second(),
         implicit,
         error_page,
+        extra: crate::extension::Fields::new(),
     })
 }
 
