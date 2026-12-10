@@ -2152,7 +2152,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-rust-passport"
-version = "0.2.2"
+version = "0.3.2"
 dependencies = [
  "aes",
  "base64 0.23.1",

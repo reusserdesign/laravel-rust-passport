@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-passport"
-version = "0.2.2"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.99"
 description = "An OAuth 2 authorization server for Laravel for Rust: authorization codes with PKCE, refresh tokens, client credentials, dynamic client registration, and consent."
