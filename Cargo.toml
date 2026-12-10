@@ -23,7 +23,7 @@ database-postgres = ["laravel-rust/database-postgres"]
 testing = []
 
 [dependencies]
-laravel-rust = { version = "0.2", default-features = false, features = ["database", "inertia"] }
+laravel-rust = { version = "0.3", default-features = false, features = ["database", "inertia"] }
 aes = "0.9"
 base64 = "0.23"
 ctr = "0.10"

@@ -1,4 +1,4 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Transaction, Driver};
 
 /// Brings the tables to Laravel Passport's schema, plus the columns this package adds, all
 /// nullable or defaulted, so a PHP application sharing the database keeps working.
@@ -7,7 +7,7 @@ use laravel::db::{AnyTransaction, Driver};
 /// becomes its owner, `owner_type` and `owner_id`; JSON columns become the text columns Passport
 /// keeps JSON in; and the columns codes no longer need go, since codes now carry them encrypted.
 /// Refresh tokens issued before keep working.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     let driver = tx.driver();
 
     if tx.schema().has_column("oauth_clients", "user_id").await? {
@@ -59,7 +59,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 
 /// Change the JSON columns to text, which SQLite's JSON columns already are.
-async fn json_to_text(tx: &mut AnyTransaction<'_>, driver: Driver) -> laravel::Result<()> {
+async fn json_to_text(tx: &mut Transaction<'_>, driver: Driver) -> laravel::Result<()> {
     let statements: &[&'static str] = match driver {
         Driver::Postgres => &[
             "alter table oauth_clients alter column redirect_uris type text using redirect_uris::text",

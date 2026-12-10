@@ -1,7 +1,7 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Laravel Passport's `oauth_auth_codes`.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // A database shared with a PHP application has the table already, from its own migration.
     if tx.schema().has_table("oauth_auth_codes").await? {
         return Ok(());

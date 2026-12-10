@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use laravel::auth::{Auth, Authenticated};
+use laravel::axum::extract::FromRequestParts as _;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::inertia::{self, props};
 use laravel::model::create;
@@ -149,8 +150,8 @@ impl<U: OAuthUser> Middleware for Prompt<U> {
             }
             // `Auth` comes from the request's parts, which a middleware reaches by taking the
             // request apart.
-            let (parts, body) = request.into_http().into_parts();
-            Auth::<U>::of(&parts).await?.logout().await?;
+            let (mut parts, body) = request.into_http().into_parts();
+            Auth::<U>::from_request_parts(&mut parts, &()).await?.logout().await?;
             let request = Request::from_http(laravel::axum::http::Request::from_parts(parts, body));
             request.session()?.put(PROMPTED_FOR_LOGIN, true);
             return Ok(next.run(request).await);

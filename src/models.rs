@@ -4,7 +4,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use laravel::db::{AnyRow, Decode, Value};
+use laravel::db::{Decode, Row, Value};
 use laravel::model::model;
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
@@ -171,7 +171,7 @@ impl<T> DerefMut for JsonText<T> {
 }
 
 impl<T: DeserializeOwned> Decode for JsonText<T> {
-    fn decode(row: &AnyRow, index: usize) -> laravel::Result<Self> {
+    fn decode(row: &Row, index: usize) -> laravel::Result<Self> {
         let text = String::decode(row, index)?;
         Ok(Self(serde_json::from_str(&text)?))
     }
