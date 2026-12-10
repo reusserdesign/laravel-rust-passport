@@ -11,6 +11,8 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use passport::{OAuthUser, Passport, Scopes, TokenGuard};
 
+laravel::db::migrations!(fn migrations = "tests/fixtures/migrations");
+
 pub use serde_json::{Value, json};
 
 /// The PKCE pair from RFC 7636, appendix B.
@@ -126,7 +128,7 @@ pub fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) 
         .with_providers(|providers| {
             providers.add(Passport::<User>::new());
         })
-        .with_migrations(laravel::db::migrations!("tests/fixtures/migrations"))
+        .with_migrations(migrations())
         .with_auth(|auth, _| {
             auth.session::<laravel::model::Users<User>>();
             auth.__page(laravel::auth::__PageKind::Login, login, concat!(file!(), ":", line!()));

@@ -14,6 +14,8 @@ use crate::http::{authorize, connections, device, json_api, metadata, register, 
 use crate::keys::Keys;
 use crate::{OAuthUser, PassportConfig};
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 /// Passport's service provider, for the application's user model `U`.
 ///
 /// It adds the config section, the migrations, the signing keys and [`TokenGuard`] as
@@ -64,7 +66,7 @@ impl<U: OAuthUser> ServiceProvider for Passport<U> {
     fn register(&self, app: &mut Registrar) {
         let settings = app.config().section::<PassportConfig>().clone();
 
-        app.migrations().add(laravel::db::migrations!("database/migrations"));
+        app.migrations().add(migrations());
         app.singleton(async |app| {
             let config = app.config();
             let testing = matches!(config.app.env, Environment::Testing);
