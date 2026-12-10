@@ -8,7 +8,7 @@ It uses Laravel Passport's tables, columns, and token formats, so it can share a
 
 ```toml
 [dependencies]
-laravel-rust-passport = "0.3"
+laravel-rust-passport = "0.2"
 ```
 
 The crate is `laravel-rust-passport`, and its library is `passport`, so code uses `passport::...`.
@@ -283,7 +283,7 @@ With the `testing` feature, an application's tests call guarded routes without a
 
 ```toml
 [dev-dependencies]
-laravel-rust-passport = { version = "0.3", features = ["testing"] }
+laravel-rust-passport = { version = "0.2", features = ["testing"] }
 ```
 
 ```rust
