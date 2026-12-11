@@ -215,7 +215,7 @@ It gives a signed-in user's browser an encrypted `laravel_token` cookie on each 
 
 ## Guarding MCP servers
 
-For an MCP server built with [laravel-mcp](https://github.com/reusserdesign/laravel-mcp-rust), guard its route the same way, set `MCP_AUTHORIZATION_SERVERS` to the application's URL (equal to the tokens' issuer), and check each tool's scope with `passport::mcp::authorize_tool`. Read-only tools need `mcp:read`, others `mcp:write`, and `mcp:use` grants both:
+For an MCP server built with [laravel-rust-mcp](https://github.com/reusserdesign/laravel-rust-mcp), guard its route the same way, set `MCP_AUTHORIZATION_SERVERS` to the application's URL (equal to the tokens' issuer), and check each tool's scope with `passport::mcp::authorize_tool`. Read-only tools need `mcp:read`, others `mcp:write`, and `mcp:use` grants both:
 
 ```rust
 laravel_mcp::Mcp::new().web_with("/mcp/app", server.authorize_tools(|tool, request| async move {
