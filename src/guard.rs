@@ -172,7 +172,7 @@ impl<U> fmt::Debug for TokenGuard<U> {
 impl<U: OAuthUser> RequestGuard for TokenGuard<U> {
     type User = U;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<U>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<U>> {
         let Some((token, client)) = live_token(request).await? else {
             return Ok(None);
         };
